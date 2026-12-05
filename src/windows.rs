@@ -1,7 +1,6 @@
 use crate::{Error, TrashContext, TrashItem, TrashItemMetadata, TrashItemSize};
 use std::{
     borrow::Borrow,
-    cell::RefCell,
     ffi::{c_void, OsStr, OsString},
     os::windows::{ffi::OsStrExt, prelude::*},
     path::{Component, Path, PathBuf, Prefix},
@@ -11,7 +10,7 @@ use windows::Win32::{
     Foundation::*, Storage::EnhancedStorage::*, System::Com::*, System::SystemServices::*, UI::Shell::*,
 };
 use windows::{
-    core::{implement, ComObject, Interface, Ref, HRESULT, PCWSTR, PWSTR},
+    core::{Interface, HRESULT, PCWSTR, PWSTR},
     Win32::System::Com::StructuredStorage::PropVariantToBSTR,
 };
 
@@ -35,11 +34,12 @@ const FACILITY_SHELL: u32 = 0x27;
 /// What a copy engine failure (`COPYENGINE_E_*`, `0x8027xxxx`) means, in the
 /// words of `sherrors.h`.
 ///
-/// These are the reasons `IFileOperation` reports per item. The system has no
-/// message text for them: `FormatMessage` either finds none or one from
-/// another facility (`0x80270002` comes out as a Network Access Protection
-/// message), so they are spelled out here. `None` for anything that is not a
-/// copy engine failure, which the system can describe itself.
+/// These are the reasons `IFileOperation` and `ITransferSource` report per
+/// item. The system has no message text for them: `FormatMessage` either
+/// finds none or one from another facility (`0x80270002` comes out as a
+/// Network Access Protection message), so they are spelled out here. `None`
+/// for anything that is not a copy engine failure, which the system can
+/// describe itself.
 fn copy_engine_reason(code: HRESULT) -> Option<&'static str> {
     if code.is_ok() || (code.0 as u32 >> 16) & 0x1FFF != FACILITY_SHELL {
         return None;
@@ -88,172 +88,6 @@ fn describe_item_failure(path: &Path, code: HRESULT) -> String {
         None => windows::core::Error::from(code).message(),
     };
     format!("windows error: {}: {reason} ({:#010x})", path.display(), code.0 as u32)
-}
-
-/// Collects, per item, why `IFileOperation` did not process it.
-///
-/// `PerformOperations` and `FinishOperations` report success when individual
-/// items were skipped (with `FOF_NO_UI` a refused item is skipped, not
-/// asked about); only `GetAnyOperationsAborted` says that something was, and
-/// only the per-item callbacks say why.
-#[implement(IFileOperationProgressSink)]
-struct FailureSink {
-    failures: RefCell<Vec<(PathBuf, HRESULT)>>,
-}
-
-impl FailureSink {
-    fn record(&self, item: Ref<'_, IShellItem>, result: HRESULT) {
-        if result.is_ok() {
-            // Success codes include copy engine ones such as
-            // `COPYENGINE_S_DONT_PROCESS_CHILDREN` for a recycled item.
-            return;
-        }
-        let path = item
-            .as_ref()
-            .and_then(|item| unsafe { get_display_name(item, SIGDN_FILESYSPATH) }.ok())
-            .map(PathBuf::from)
-            .unwrap_or_default();
-        self.failures.borrow_mut().push((path, result));
-    }
-}
-
-#[allow(non_snake_case)] // the method names are COM's
-impl IFileOperationProgressSink_Impl for FailureSink_Impl {
-    fn StartOperations(&self) -> windows::core::Result<()> {
-        Ok(())
-    }
-    fn FinishOperations(&self, _result: HRESULT) -> windows::core::Result<()> {
-        Ok(())
-    }
-    fn PreRenameItem(&self, _flags: u32, _item: Ref<'_, IShellItem>, _new_name: &PCWSTR) -> windows::core::Result<()> {
-        Ok(())
-    }
-    fn PostRenameItem(
-        &self,
-        _flags: u32,
-        item: Ref<'_, IShellItem>,
-        _new_name: &PCWSTR,
-        result: HRESULT,
-        _new_item: Ref<'_, IShellItem>,
-    ) -> windows::core::Result<()> {
-        self.record(item, result);
-        Ok(())
-    }
-    fn PreMoveItem(
-        &self,
-        _flags: u32,
-        _item: Ref<'_, IShellItem>,
-        _destination: Ref<'_, IShellItem>,
-        _new_name: &PCWSTR,
-    ) -> windows::core::Result<()> {
-        Ok(())
-    }
-    fn PostMoveItem(
-        &self,
-        _flags: u32,
-        item: Ref<'_, IShellItem>,
-        _destination: Ref<'_, IShellItem>,
-        _new_name: &PCWSTR,
-        result: HRESULT,
-        _new_item: Ref<'_, IShellItem>,
-    ) -> windows::core::Result<()> {
-        self.record(item, result);
-        Ok(())
-    }
-    fn PreCopyItem(
-        &self,
-        _flags: u32,
-        _item: Ref<'_, IShellItem>,
-        _destination: Ref<'_, IShellItem>,
-        _new_name: &PCWSTR,
-    ) -> windows::core::Result<()> {
-        Ok(())
-    }
-    fn PostCopyItem(
-        &self,
-        _flags: u32,
-        item: Ref<'_, IShellItem>,
-        _destination: Ref<'_, IShellItem>,
-        _new_name: &PCWSTR,
-        result: HRESULT,
-        _new_item: Ref<'_, IShellItem>,
-    ) -> windows::core::Result<()> {
-        self.record(item, result);
-        Ok(())
-    }
-    fn PreDeleteItem(&self, _flags: u32, _item: Ref<'_, IShellItem>) -> windows::core::Result<()> {
-        Ok(())
-    }
-    fn PostDeleteItem(
-        &self,
-        _flags: u32,
-        item: Ref<'_, IShellItem>,
-        result: HRESULT,
-        _new_item: Ref<'_, IShellItem>,
-    ) -> windows::core::Result<()> {
-        self.record(item, result);
-        Ok(())
-    }
-    fn PreNewItem(
-        &self,
-        _flags: u32,
-        _destination: Ref<'_, IShellItem>,
-        _new_name: &PCWSTR,
-    ) -> windows::core::Result<()> {
-        Ok(())
-    }
-    fn PostNewItem(
-        &self,
-        _flags: u32,
-        _destination: Ref<'_, IShellItem>,
-        _new_name: &PCWSTR,
-        _template_name: &PCWSTR,
-        _attributes: u32,
-        _result: HRESULT,
-        _new_item: Ref<'_, IShellItem>,
-    ) -> windows::core::Result<()> {
-        Ok(())
-    }
-    fn UpdateProgress(&self, _total: u32, _so_far: u32) -> windows::core::Result<()> {
-        Ok(())
-    }
-    fn ResetTimer(&self) -> windows::core::Result<()> {
-        Ok(())
-    }
-    fn PauseTimer(&self) -> windows::core::Result<()> {
-        Ok(())
-    }
-    fn ResumeTimer(&self) -> windows::core::Result<()> {
-        Ok(())
-    }
-}
-
-/// Runs `operation`'s queued work with a [`FailureSink`] attached and turns
-/// an aborted item into an error naming it and the reason.
-fn perform_reporting_failures(operation: &IFileOperation) -> Result<(), Error> {
-    let sink = ComObject::new(FailureSink { failures: RefCell::new(Vec::new()) });
-    let sink_interface: IFileOperationProgressSink = sink.to_interface();
-    let cookie = unsafe { operation.Advise(&sink_interface) }?;
-    let performed = unsafe { operation.PerformOperations() };
-    let aborted = unsafe { operation.GetAnyOperationsAborted() }.map(|aborted| aborted.as_bool());
-    // Detach before any `?`: the operation holds a reference to the sink.
-    let unadvised = unsafe { operation.Unadvise(cookie) };
-    let failures = sink.failures.take();
-
-    if let Some((path, code)) = failures.first() {
-        let mut description = describe_item_failure(path, *code);
-        if failures.len() > 1 {
-            description.push_str(&format!(" (and {} more item(s))", failures.len() - 1));
-        }
-        return Err(Error::Os { code: code.0, description });
-    }
-    performed?;
-    if aborted? {
-        // Aborted without a reason for any item, e.g. cancelled as a whole.
-        return Err(Error::Unknown { description: "Some operations were aborted".into() });
-    }
-    unadvised?;
-    Ok(())
 }
 
 fn to_wide_path(path: impl AsRef<OsStr>) -> Vec<u16> {
@@ -322,25 +156,42 @@ impl PlatformTrashContext {
     }
 }
 impl TrashContext {
-    /// See https://docs.microsoft.com/en-us/windows/win32/api/shellapi/ns-shellapi-_shfileopstructa
+    /// Moves each item into the Recycle Bin with `ITransferSource::RecycleItem`, which only
+    /// recycles.
+    ///
+    /// Not `IFileOperation::DeleteItem`: it deletes an item permanently when it cannot recycle
+    /// it. On a network share, which has no Recycle Bin, it does so without asking. For an item
+    /// larger than the Recycle Bin may hold, `FOF_WANTNUKEWARNING` makes it ask first, in a modal
+    /// dialog that `FOF_NO_UI` does not suppress, so the call blocks until someone answers it,
+    /// forever where nobody can see the dialog; without that flag it does not ask either. No
+    /// operation flag makes it fail instead. `RecycleItem` leaves such an item where it is and
+    /// says why.
     pub(crate) fn delete_specified_canonicalized(&self, full_paths: Vec<PathBuf>) -> Result<(), Error> {
         ensure_com_initialized();
-        unsafe {
-            let pfo: IFileOperation = CoCreateInstance(&FileOperation as *const _, None, CLSCTX_ALL)?;
-
-            pfo.SetOperationFlags(FOF_NO_UI | FOF_ALLOWUNDO | FOF_WANTNUKEWARNING)?;
-
-            for full_path in full_paths.iter() {
+        let recycle_bin: IShellItem =
+            unsafe { SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None) }?;
+        // Every path is looked up before anything is recycled, so a path the shell cannot parse
+        // fails the call with nothing recycled.
+        let items = full_paths
+            .iter()
+            .map(|full_path| {
                 let parsing_name = to_shell_parsing_name(full_path);
+                unsafe { SHCreateItemFromParsingName(PCWSTR(parsing_name.as_ptr()), None) }
+            })
+            .collect::<windows::core::Result<Vec<IShellItem>>>()?;
+        // An item that cannot be recycled does not keep the others from being recycled.
+        let failures: Vec<_> =
+            items.iter().filter_map(|item| recycle(item, &recycle_bin).err().map(|err| (item, err.code()))).collect();
 
-                let shi: IShellItem = SHCreateItemFromParsingName(PCWSTR(parsing_name.as_ptr()), None)?;
-
-                pfo.DeleteItem(&shi, None)?;
-            }
-            // https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-performoperations
-            // PerformOperations can return a success code while items were skipped; the sink reports which and why.
-            perform_reporting_failures(&pfo)
+        let Some((item, code)) = failures.first() else {
+            return Ok(());
+        };
+        let path = unsafe { get_display_name(item, SIGDN_FILESYSPATH) }.map(PathBuf::from).unwrap_or_default();
+        let mut description = describe_item_failure(&path, *code);
+        if failures.len() > 1 {
+            description.push_str(&format!(" (and {} more item(s))", failures.len() - 1));
         }
+        Err(Error::Os { code: code.0, description })
     }
 
     /// Removes all files and folder paths recursively.
@@ -348,6 +199,13 @@ impl TrashContext {
         self.delete_specified_canonicalized(full_paths)?;
         Ok(())
     }
+}
+
+/// Moves `item` into `recycle_bin` through the transfer source of the folder that holds it.
+fn recycle(item: &IShellItem, recycle_bin: &IShellItem) -> windows::core::Result<()> {
+    let folder = unsafe { item.GetParent() }?;
+    let source: ITransferSource = unsafe { folder.BindToHandler(None, &BHID_Transfer) }?;
+    unsafe { source.RecycleItem(item, recycle_bin, TSF_NORMAL.0 as u32) }.map(|_recycled| ())
 }
 
 pub fn list() -> Result<Vec<TrashItem>, Error> {
