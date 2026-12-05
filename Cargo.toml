@@ -34,7 +34,8 @@ log = "0.4"
 
 [dev-dependencies]
 serial_test = { version = "2.0.0", default-features = false }
-jiff = "1.0.0"
+# Named-zone tests also run in Cross images without system zoneinfo.
+jiff = { version = "1.0.0", features = ["tzdb-bundle-always"] }
 once_cell = "1.18.0"
 env_logger = "0.10.0"
 tempfile = "3.8.0"
