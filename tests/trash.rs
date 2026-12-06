@@ -230,3 +230,90 @@ fn delete_reports_why_an_item_was_refused() {
         other => panic!("expected Error::Os, got {other:?}"),
     }
 }
+
+/// A file larger than the Recycle Bin may hold is left where it is, the items
+/// around it are recycled, and `delete_all` names the file and the reason.
+/// The shell used to ask whether to delete such a file permanently instead,
+/// in a modal dialog that `FOF_NO_UI` does not suppress, so the call blocked
+/// until someone answered it — forever where nobody can see the dialog, as
+/// in CI. The file is sparse: 1 TiB long, next to nothing on disk.
+#[cfg(windows)]
+#[test]
+#[serial]
+fn delete_all_keeps_an_item_too_large_for_the_recycle_bin() {
+    use std::{sync::mpsc, time::Duration};
+    use windows::{core::HRESULT, Win32::UI::Shell::COPYENGINE_E_RECYCLE_SIZE_TOO_BIG};
+
+    init_logging();
+    let before = get_unique_name();
+    let too_large = format!("{}.bin", get_unique_name());
+    let after = get_unique_name();
+    File::create_new(&before).unwrap();
+    File::create_new(&after).unwrap();
+    File::create_new(&too_large).unwrap();
+    let output = std::process::Command::new("fsutil").args(["sparse", "setflag", &too_large]).output().unwrap();
+    assert!(output.status.success(), "fsutil sparse setflag {too_large}: {output:?}");
+    File::options().write(true).open(&too_large).unwrap().set_len(1 << 40).unwrap();
+
+    // Should the dialog come back, fail rather than wait for an answer.
+    let (sender, receiver) = mpsc::channel();
+    let paths = [before.clone(), too_large.clone(), after.clone()];
+    std::thread::spawn(move || sender.send(delete_all(&paths)).ok());
+    let result =
+        receiver.recv_timeout(Duration::from_secs(60)).expect("`delete_all` did not return: a dialog is open?");
+
+    let kept = Path::new(&too_large).exists();
+    if kept {
+        std::fs::remove_file(&too_large).unwrap();
+    }
+    assert!(kept, "the file was deleted: {result:?}");
+    assert!(!Path::new(&before).exists() && !Path::new(&after).exists(), "the other items were not recycled");
+    match result {
+        Err(trash::Error::Os { code, description }) => {
+            assert_eq!(HRESULT(code), COPYENGINE_E_RECYCLE_SIZE_TOO_BIG, "unexpected code: {description}");
+            assert!(description.contains(&too_large), "the item is not named: {description}");
+            assert!(description.contains("too large for the Recycle Bin"), "the reason is missing: {description}");
+        }
+        other => panic!("expected Error::Os, got {other:?}"),
+    }
+}
+
+/// A file on a network share is left where it is, and `delete` says why: a
+/// share has no Recycle Bin, and the shell used to delete such a file
+/// permanently, without asking. The share is the administrative share of the
+/// drive the tests run on, `\\localhost\C$`; only an elevated process can
+/// reach it, so elsewhere there is nothing to check.
+#[cfg(windows)]
+#[test]
+#[serial]
+fn delete_keeps_an_item_on_a_network_share() {
+    use windows::{core::HRESULT, Win32::UI::Shell::COPYENGINE_E_RECYCLE_BIN_NOT_FOUND};
+
+    init_logging();
+    let name = get_unique_name();
+    File::create_new(&name).unwrap();
+    let local = std::env::current_dir().unwrap().join(&name);
+    let (drive, rest) = local.to_str().unwrap().split_once(":\\").expect("the tests run on a drive");
+    let shared = PathBuf::from(format!(r"\\localhost\{drive}$\{rest}"));
+    if !shared.exists() {
+        std::fs::remove_file(&name).unwrap();
+        eprintln!("skipped: {shared:?} cannot be reached; administrative shares need an elevated process");
+        return;
+    }
+
+    let result = delete(&shared);
+
+    let kept = Path::new(&name).exists();
+    if kept {
+        std::fs::remove_file(&name).unwrap();
+    }
+    assert!(kept, "the file was deleted: {result:?}");
+    match result {
+        Err(trash::Error::Os { code, description }) => {
+            assert_eq!(HRESULT(code), COPYENGINE_E_RECYCLE_BIN_NOT_FOUND, "unexpected code: {description}");
+            assert!(description.contains(&name), "the item is not named: {description}");
+            assert!(description.contains("Recycle Bin"), "the reason is missing: {description}");
+        }
+        other => panic!("expected Error::Os, got {other:?}"),
+    }
+}
