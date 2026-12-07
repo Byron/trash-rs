@@ -379,6 +379,7 @@ async fn trash_complex_mounts_with_symlink() {
     // The trash must be /foo/.Trash-0/files/doe.
     let in_foo_trash = c.path_is_file("/foo/.Trash-0/files/doe").await;
     assert!(in_foo_trash, "file must be trashed under /foo/.Trash-0/ (mount A)");
+    c.exec_ok("grep -Fxq 'Path=alice/john/doe' /foo/.Trash-0/info/doe.trashinfo").await;
 
     // Must NOT appear under mount B's trash.
     let in_bar_trash = c.path_exists("/foo/bar/.Trash-0/files/doe").await;
@@ -432,6 +433,7 @@ async fn trash_complex_mounts_home_trash_via_symlink() {
     // is the same mount as the file.  The file must land there.
     let in_home_trash = c.path_is_file("/foo/bar/baz/john/Trash/files/doe").await;
     assert!(in_home_trash, "file must be in the home trash (/foo/alice/john/Trash)");
+    c.exec_ok("grep -Fxq 'Path=/foo/alice/john/doe' /foo/alice/john/Trash/info/doe.trashinfo").await;
 
     // Must NOT fall back to the per-mount trash on /foo.
     let in_foo_trash = c.path_exists("/foo/.Trash-0/files/doe").await;

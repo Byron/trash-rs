@@ -47,7 +47,7 @@ impl TrashContext {
                 debug!("The topdir was identical to the 'home trash' topdir, so moving to the home trash.");
                 // Note that the following function creates the trash folder
                 // and its required subfolders in case they don't exist.
-                move_to_trash(path, &home_trash, topdir).map_err(|(p, e)| fs_error(p, e))?;
+                move_to_trash(path, &home_trash, None).map_err(|(p, e)| fs_error(p, e))?;
             } else {
                 // Try the per-volume trash first ($topdir/.Trash/$uid or
                 // $topdir/.Trash-$uid).  When that fails because the
@@ -56,12 +56,12 @@ impl TrashContext {
                 // trash the file into the user's home trash or refuse to
                 // trash it" when per-volume trash is unavailable.
                 match execute_on_mounted_trash_folders(uid, topdir, true, true, |trash_path| {
-                    move_to_trash(&path, trash_path, topdir)
+                    move_to_trash(&path, trash_path, Some(topdir))
                 }) {
                     Ok(()) => {}
                     Err((_, ref e)) if e.kind() == ErrorKind::PermissionDenied => {
                         debug!("Per-volume trash on {:?} failed ({}), falling back to home trash.", topdir, e);
-                        move_to_trash(path, &home_trash, topdir).map_err(|(p, e)| fs_error(p, e))?;
+                        move_to_trash(path, &home_trash, None).map_err(|(p, e)| fs_error(p, e))?;
                     }
                     Err((p, e)) => return Err(fs_error(p, e)),
                 }
@@ -488,12 +488,20 @@ fn execute_on_mounted_trash_folders<F: FnMut(PathBuf) -> Result<(), FsError>>(
     Ok(())
 }
 
-fn move_to_trash(
-    src: impl AsRef<Path>,
-    trash_folder: impl AsRef<Path>,
-    _topdir: impl AsRef<Path>,
-) -> Result<(), FsError> {
+fn move_to_trash(src: impl AsRef<Path>, trash_folder: impl AsRef<Path>, topdir: Option<&Path>) -> Result<(), FsError> {
     let src = src.as_ref();
+
+    // For per-volume trash, we use a relative path instead of an absolute one so we can
+    // still restore the file if the volume is mounted somewhere else.
+    // See https://github.com/Byron/trash-rs/issues/170
+    let info_path = if let Some(topdir) = topdir {
+        src.strip_prefix(topdir).ok().filter(|path| !path.as_os_str().is_empty()).ok_or_else(|| {
+            (src.to_owned(), std::io::Error::new(ErrorKind::InvalidInput, "invalid per-volume trash path"))
+        })?
+    } else {
+        src
+    };
+
     let trash_folder = trash_folder.as_ref();
     let files_folder = trash_folder.join("files");
     let info_folder = trash_folder.join("info");
@@ -547,8 +555,8 @@ fn move_to_trash(
                 // Write the info file before actually moving anything
                 writeln!(file, "[Trash Info]")
                     .and_then(|_| {
-                        let absolute_uri = encode_uri_path(src);
-                        writeln!(file, "Path={absolute_uri}").and_then(|_| {
+                        let uri = encode_uri_path(info_path);
+                        writeln!(file, "Path={uri}").and_then(|_| {
                             #[cfg(feature = "jiff")]
                             {
                                 let now = jiff::Timestamp::now().to_zoned_datetime(local_timezone());
