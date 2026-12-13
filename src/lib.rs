@@ -503,11 +503,16 @@ pub mod os_limited {
     /// # Example
     ///
     /// ```
-    /// use trash::os_limited::{list, metadata};
-    /// let trash_items = list().unwrap();
-    /// for item in trash_items {
-    ///     println!("{:#?}", metadata(&item).unwrap());
-    /// }
+    /// use std::fs::File;
+    /// use trash::{delete, os_limited::{list, metadata, purge_all}};
+    ///
+    /// let filename = "trash-metadata-example";
+    /// File::create_new(filename).unwrap();
+    /// delete(filename).unwrap();
+    /// let selected: Vec<_> = list().unwrap().into_iter().filter(|x| x.name == filename).collect();
+    /// assert_eq!(selected.len(), 1);
+    /// println!("{:#?}", metadata(&selected[0]).unwrap());
+    /// purge_all(selected).unwrap();
     /// ```
     pub fn metadata(item: &TrashItem) -> Result<TrashItemMetadata, Error> {
         platform::metadata(item)
