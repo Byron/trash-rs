@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 5.4.2 (2026-12-13)
 
 This is the final planned release of `trash`. The crate is unmaintained: no further bug fixes, security fixes, or support are planned. Existing releases and the MIT-licensed source remain available.
 
@@ -24,11 +24,23 @@ This is the final planned release of `trash`. The crate is unmaintained: no furt
   <!-- agent -->
   Read trash payload metadata without following the final symlink so restore reserves a file rather than a directory for a link. Cover restoration of a link to an existing directory with an isolated trash fixture.
 
+### Fixed
+
+- Reject delete paths ending in `..` before moving any items. Previously a path like `child/..` could move `child` instead of the requested directory.
+- Resolve relative Freedesktop trash receipts against their source volume, even when the trash directory is a separate mount ([#174](https://github.com/Byron/trash-rs/issues/174)).
+- Stop using shared libc mount-table buffers on Linux and BSD, removing the thread-safety hazard described in [#42](https://github.com/Byron/trash-rs/issues/42). Mount paths with non-UTF-8 bytes are preserved.
+- On macOS, stop substituting percent escapes for non-UTF-8 path bytes. Finder rejects paths it cannot represent; `NsFileManager` uses file URLs that preserve the original bytes.
+- On Windows, reject deletion paths that the Shell could reinterpret as a different item, such as names with trailing dots or spaces. Report aborted restore and purge batches as errors, and return a structured error instead of panicking if COM initialization fails.
+
+### Changed
+
+- Updated the Linux container-test dependency to remove the vulnerable `tokio-tar` dev dependency. The library's minimum Rust version remains unchanged.
+
 ### Commit Statistics
 
 <csr-read-only-do-not-edit/>
 
-- 5 commits contributed to the release.
+- 6 commits contributed to the release.
 - 4 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
 
@@ -39,7 +51,8 @@ This is the final planned release of `trash`. The crate is unmaintained: no furt
 <details><summary>view details</summary>
 
 - **Uncategorized**
-  - The final commit ([`7663d8f`](https://github.com/Byron/trash-rs/commit/7663d8f31202bdef4587b3c85710eff0310b71c9))
+  - Merge pull request #175 from Byron/final-fixes ([`4e2b72f`](https://github.com/Byron/trash-rs/commit/4e2b72f1585dddf49c0ec47318ff592e27408d20))
+  - The final commit ([`9a5569b`](https://github.com/Byron/trash-rs/commit/9a5569b9f13127c2db7fdd616eeac57cc476bd57))
   - Leave symlinks in place on cross-filesystem trash moves ([`2b77ec2`](https://github.com/Byron/trash-rs/commit/2b77ec2dcd8f10174887003fc9500f04b26d9e36))
   - Restore directory symlinks without following them ([`a44883e`](https://github.com/Byron/trash-rs/commit/a44883e2eaa00136411a6882daaf22cb711bac60))
   - Clean up runtime and Linux test dependencies ([`6ad3d81`](https://github.com/Byron/trash-rs/commit/6ad3d81906800c06313863d81eb4bbf565ff178e))
@@ -2006,19 +2019,3 @@ All previous 2.0.* releases which contained this function were yanked from crate
   - Initial ([`4c23314`](https://github.com/Byron/trash-rs/commit/4c233148288711419a04fdfa96e36dcb77f0469f))
 
 </details>
-
-## 5.4.2
-
-This is the final planned release of `trash`. The crate is unmaintained: no further bug fixes, security fixes, or support are planned. Existing releases and the MIT-licensed source remain available.
-
-### Fixed
-
-- Reject delete paths ending in `..` before moving any items. Previously a path like `child/..` could move `child` instead of the requested directory.
-- Resolve relative Freedesktop trash receipts against their source volume, even when the trash directory is a separate mount ([#174](https://github.com/Byron/trash-rs/issues/174)).
-- Stop using shared libc mount-table buffers on Linux and BSD, removing the thread-safety hazard described in [#42](https://github.com/Byron/trash-rs/issues/42). Mount paths with non-UTF-8 bytes are preserved.
-- On macOS, stop substituting percent escapes for non-UTF-8 path bytes. Finder rejects paths it cannot represent; `NsFileManager` uses file URLs that preserve the original bytes.
-- On Windows, reject deletion paths that the Shell could reinterpret as a different item, such as names with trailing dots or spaces. Report aborted restore and purge batches as errors, and return a structured error instead of panicking if COM initialization fails.
-
-### Changed
-
-- Updated the Linux container-test dependency to remove the vulnerable `tokio-tar` dev dependency. The library's minimum Rust version remains unchanged.
