@@ -144,6 +144,7 @@ async fn trash_is_dir() {
 
     let verify = c.path_is_file("/home/u/.local/share/Trash/files/target-file").await;
     assert!(verify, "file should appear in Trash/files/");
+    c.exec_ok("grep -Fxq 'Path=/target-file' /home/u/.local/share/Trash/info/target-file.trashinfo").await;
 }
 
 /// The home trash path is a regular *file* (not a directory).
@@ -258,6 +259,7 @@ async fn trash_is_mount() {
     // The file is on the root FS; the library places it in the root FS's per-UID trash.
     let verify = c.path_is_file("/.Trash-0/files/target-file").await;
     assert!(verify, "file should be in /.Trash-0/ (the root FS trash)");
+    c.exec_ok("grep -Fxq 'Path=target-file' /.Trash-0/info/target-file.trashinfo").await;
 
     // The home trash mount must remain empty.
     let home_trash_empty = c.exec_cmd("test -z \"$(ls /home/u/.local/share/Trash/files/ 2>/dev/null)\"").await;
@@ -379,6 +381,7 @@ async fn trash_complex_mounts_with_symlink() {
     // The trash must be /foo/.Trash-0/files/doe.
     let in_foo_trash = c.path_is_file("/foo/.Trash-0/files/doe").await;
     assert!(in_foo_trash, "file must be trashed under /foo/.Trash-0/ (mount A)");
+    c.exec_ok("grep -Fxq 'Path=alice/john/doe' /foo/.Trash-0/info/doe.trashinfo").await;
 
     // Must NOT appear under mount B's trash.
     let in_bar_trash = c.path_exists("/foo/bar/.Trash-0/files/doe").await;

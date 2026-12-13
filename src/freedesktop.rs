@@ -47,7 +47,7 @@ impl TrashContext {
                 debug!("The topdir was identical to the 'home trash' topdir, so moving to the home trash.");
                 // Note that the following function creates the trash folder
                 // and its required subfolders in case they don't exist.
-                move_to_trash(path, &home_trash, topdir).map_err(|(p, e)| fs_error(p, e))?;
+                move_to_trash(path, &home_trash, None).map_err(|(p, e)| fs_error(p, e))?;
             } else {
                 // Try the per-volume trash first ($topdir/.Trash/$uid or
                 // $topdir/.Trash-$uid).  When that fails because the
@@ -56,12 +56,12 @@ impl TrashContext {
                 // trash the file into the user's home trash or refuse to
                 // trash it" when per-volume trash is unavailable.
                 match execute_on_mounted_trash_folders(uid, topdir, true, true, |trash_path| {
-                    move_to_trash(&path, trash_path, topdir)
+                    move_to_trash(&path, trash_path, Some(topdir))
                 }) {
                     Ok(()) => {}
                     Err((_, ref e)) if e.kind() == ErrorKind::PermissionDenied => {
                         debug!("Per-volume trash on {:?} failed ({}), falling back to home trash.", topdir, e);
-                        move_to_trash(path, &home_trash, topdir).map_err(|(p, e)| fs_error(p, e))?;
+                        move_to_trash(path, &home_trash, None).map_err(|(p, e)| fs_error(p, e))?;
                     }
                     Err((p, e)) => return Err(fs_error(p, e)),
                 }
@@ -491,9 +491,16 @@ fn execute_on_mounted_trash_folders<F: FnMut(PathBuf) -> Result<(), FsError>>(
 fn move_to_trash(
     src: impl AsRef<Path>,
     trash_folder: impl AsRef<Path>,
-    _topdir: impl AsRef<Path>,
+    relative_to: Option<&Path>,
 ) -> Result<(), FsError> {
     let src = src.as_ref();
+    let original_path = match relative_to {
+        Some(topdir) => src.strip_prefix(topdir).ok().filter(|path| !path.as_os_str().is_empty()).ok_or_else(|| {
+            (src.to_owned(), std::io::Error::new(ErrorKind::InvalidInput, "source must be below its mount point"))
+        })?,
+        None => src,
+    };
+    let encoded_path = encode_uri_path(original_path);
     let trash_folder = trash_folder.as_ref();
     let files_folder = trash_folder.join("files");
     let info_folder = trash_folder.join("info");
@@ -547,18 +554,16 @@ fn move_to_trash(
                 // Write the info file before actually moving anything
                 writeln!(file, "[Trash Info]")
                     .and_then(|_| {
-                        let absolute_uri = encode_uri_path(src);
-                        writeln!(file, "Path={absolute_uri}").and_then(|_| {
-                            #[cfg(feature = "jiff")]
-                            {
-                                let now = jiff::Timestamp::now().to_zoned_datetime(local_timezone());
-                                writeln!(file, "DeletionDate={}", now.strftime("%Y-%m-%dT%H:%M:%S"))
-                            }
-                            #[cfg(not(feature = "jiff"))]
-                            {
-                                Ok(())
-                            }
-                        })
+                        writeln!(file, "Path={encoded_path}")?;
+                        #[cfg(feature = "jiff")]
+                        {
+                            let now = jiff::Timestamp::now().to_zoned_datetime(local_timezone());
+                            writeln!(file, "DeletionDate={}", now.strftime("%Y-%m-%dT%H:%M:%S"))
+                        }
+                        #[cfg(not(feature = "jiff"))]
+                        {
+                            Ok(())
+                        }
                     })
                     .map_err(|e| (info_file_path.to_owned(), e))?;
             }
@@ -1049,6 +1054,27 @@ mod tests {
         let time = super::deletion_timestamp(repeated_hour, &berlin);
 
         assert_eq!(time, Some(earlier.as_second()));
+    }
+
+    #[test]
+    fn per_volume_trashinfo_records_an_encoded_path_relative_to_the_mount() {
+        let volume = tempfile::tempdir().unwrap();
+        let topdir = volume.path().canonicalize().unwrap();
+        let docs = topdir.join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        let name = OsString::from_vec(b"a b%\xff.txt".to_vec());
+        let source = docs.join(&name);
+        std::fs::write(&source, b"payload").unwrap();
+        let trash = topdir.join(".Trash/1000");
+
+        super::move_to_trash(&source, &trash, Some(&topdir)).unwrap();
+
+        let mut info_name = name.clone();
+        info_name.push(".trashinfo");
+        let info = std::fs::read_to_string(trash.join("info").join(info_name)).unwrap();
+        assert_eq!(info.lines().nth(1), Some("Path=docs/a%20b%25%FF.txt"));
+        assert_eq!(std::fs::read(trash.join("files").join(name)).unwrap(), b"payload");
+        assert!(!source.exists());
     }
 
     #[test]
