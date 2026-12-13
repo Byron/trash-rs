@@ -309,8 +309,7 @@ pub fn metadata(item: &TrashItem) -> Result<TrashItemMetadata, Error> {
     let info_file = &item.id;
 
     let file = restorable_file_in_trash_from_info_file(info_file);
-    ensure_virtually_exists(&file)?;
-    let metadata = fs::symlink_metadata(&file).map_err(|e| fs_error(&file, e))?;
+    let metadata = trash_file_metadata(&file)?;
     let is_dir = metadata.is_dir();
     let size = if is_dir {
         TrashItemSize::Entries(fs::read_dir(&file).map_err(|e| fs_error(&file, e))?.count())
@@ -320,28 +319,15 @@ pub fn metadata(item: &TrashItem) -> Result<TrashItemMetadata, Error> {
     Ok(TrashItemMetadata { size })
 }
 
-/// The path points to:
-/// - existing file | directory | symlink => Ok(true)
-/// - broken symlink => Ok(true)
-/// - nothing => Ok(false)
-/// - I/O Error => Err(Io)
-#[inline]
-fn virtually_exists(path: &Path) -> std::io::Result<bool> {
-    Ok(path.try_exists()? || path.is_symlink())
-}
-
-const MISSING_TRASH_FILE: &str = "trash item referenced by .trashinfo is missing from trash/files";
-
-/// Ensures the path virtually exists, returning an error if it does not.
-/// This is used instead of `assert!` to gracefully handle cases where the trash file
-/// referenced by a `.trashinfo` file is missing from the `files` directory.
-#[inline]
-fn ensure_virtually_exists(path: &Path) -> Result<(), Error> {
-    if virtually_exists(path).map_err(|e| fs_error(path, e))? {
-        Ok(())
-    } else {
-        Err(fs_error(path, std::io::Error::new(std::io::ErrorKind::NotFound, MISSING_TRASH_FILE)))
-    }
+fn trash_file_metadata(path: &Path) -> Result<fs::Metadata, Error> {
+    fs::symlink_metadata(path).map_err(|error| {
+        let error = if error.kind() == ErrorKind::NotFound {
+            std::io::Error::new(ErrorKind::NotFound, "trash item referenced by .trashinfo is missing from trash/files")
+        } else {
+            error
+        };
+        fs_error(path, error)
+    })
 }
 
 pub fn purge_all<I>(items: I) -> Result<(), Error>
@@ -399,14 +385,14 @@ where
         // that either there's a bug in this code or the target system didn't follow
         // the specification.
         let file = restorable_file_in_trash_from_info_file(info_file);
-        ensure_virtually_exists(&file)?;
+        let metadata = trash_file_metadata(&file)?;
         // TODO add option to forcefully replace any target at the restore location
         // if it already exists.
         let original_path = item.original_path();
         // Make sure the parent exists so that `create_dir` doesn't faile due to that.
         std::fs::create_dir_all(&item.original_parent).map_err(|e| fs_error(&item.original_parent, e))?;
         let mut collision = false;
-        if file.is_dir() {
+        if metadata.is_dir() {
             // NOTE create_dir_all succeeds when the path already exist but create_dir
             // fails with `std::io::ErrorKind::AlreadyExists`.
             if let Err(e) = std::fs::create_dir(&original_path) {
@@ -1222,6 +1208,32 @@ mod tests {
         // Let's try to purge all the items we just created but ignore any errors
         // as this test should succeed as long as `list` works properly.
         let _ = purge_all(items.into_values().flatten());
+    }
+
+    #[test]
+    fn restore_symlink_to_existing_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        let receipt = root.path().join("Trash/info/link.trashinfo");
+        let payload = root.path().join("Trash/files/link");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(payload.parent().unwrap()).unwrap();
+        std::fs::write(&receipt, b"[Trash Info]\nPath=link\n").unwrap();
+        unix::fs::symlink(&target, &payload).unwrap();
+
+        restore_all([crate::TrashItem {
+            id: receipt.clone().into_os_string(),
+            name: "link".into(),
+            original_parent: root.path().to_owned(),
+            time_deleted: -1,
+        }])
+        .unwrap();
+
+        assert_eq!(std::fs::read_link(root.path().join("link")).unwrap(), target);
+        assert!(target.is_dir());
+        assert!(!payload.is_symlink());
+        assert!(!receipt.exists());
     }
 
     #[test]
