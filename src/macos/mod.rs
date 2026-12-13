@@ -1,11 +1,15 @@
 use std::{
-    ffi::OsString,
+    borrow::Cow,
+    ffi::{CStr, CString},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Command,
+    ptr::NonNull,
 };
 
 use log::trace;
-use objc2_foundation::{NSFileManager, NSString, NSURL};
+use objc2::{msg_send, rc::Retained, ClassType};
+use objc2_foundation::{NSFileManager, NSURL};
 
 use crate::{into_unknown, Error, TrashContext};
 
@@ -25,6 +29,7 @@ pub enum DeleteMethod {
     /// - Might ask the user to give additional permissions to the app
     /// - Produces the sound that Finder usually makes when deleting a file
     /// - Shows the "Put Back" option in the context menu, when using the Finder application
+    /// - Requires paths to be valid UTF-8
     ///
     /// This is the default.
     Finder,
@@ -38,7 +43,7 @@ pub enum DeleteMethod {
     ///   example dragging out from the Trash folder). This is a macOS bug. Read more about it
     ///   at:
     ///   - <https://github.com/sindresorhus/macos-trash/issues/4>
-    ///   - <https://github.com/ArturKovacs/trash-rs/issues/14>
+    ///   - <https://github.com/Byron/trash-rs/issues/14>
     NsFileManager,
 }
 impl DeleteMethod {
@@ -84,17 +89,11 @@ impl TrashContext {
 
 fn delete_using_file_mgr<P: AsRef<Path>>(full_paths: &[P]) -> Result<(), Error> {
     trace!("Starting delete_using_file_mgr");
+    // Reject an unrepresentable path before trashing any item in the batch.
+    let urls = full_paths.iter().map(|path| file_manager_url(path.as_ref())).collect::<Result<Vec<_>, _>>()?;
     let file_mgr = NSFileManager::defaultManager();
-    for path in full_paths {
-        let path = path.as_ref().as_os_str().as_encoded_bytes();
-        let path = match std::str::from_utf8(path) {
-            Ok(path_utf8) => NSString::from_str(path_utf8), // utf-8 path, use as is
-            Err(_) => NSString::from_str(&percent_encode(path)), // binary path, %-encode it
-        };
-
-        trace!("Starting fileURLWithPath");
-        let url = NSURL::fileURLWithPath(&path);
-        trace!("Finished fileURLWithPath");
+    for (path, url) in full_paths.iter().zip(urls) {
+        let path = path.as_ref();
 
         trace!("Calling trashItemAtURL");
         let res = file_mgr.trashItemAtURL_resultingItemURL_error(&url, None);
@@ -109,29 +108,41 @@ fn delete_using_file_mgr<P: AsRef<Path>>(full_paths: &[P]) -> Result<(), Error> 
     Ok(())
 }
 
+fn file_manager_url(path: &Path) -> Result<Retained<NSURL>, Error> {
+    let bytes = CString::new(path.as_os_str().as_bytes()).map_err(|_| nul_in_path(path))?;
+    // A URL can preserve bytes that its text `path` property cannot represent. Never substitute
+    // text such as `%80` for a raw byte: that would name a different file on some file systems.
+    // Do not append a directory separator to a symlink that points to a directory.
+    let is_dir = path.symlink_metadata().is_ok_and(|metadata| metadata.is_dir());
+    file_url_from_bytes(&bytes, is_dir).filter(|url| url_preserves_path(url, &bytes)).ok_or_else(|| Error::Unknown {
+        description: format!("Foundation could not represent {path:?} as a file URL without changing its bytes"),
+    })
+}
+
+fn file_url_from_bytes(path: &CStr, is_dir: bool) -> Option<Retained<NSURL>> {
+    // Accept a nil result: the generated binding assumes a path in canonical UTF-8.
+    // SAFETY: `path` is a NUL-terminated C string that remains valid throughout the call.
+    unsafe {
+        msg_send![NSURL::class(), fileURLWithFileSystemRepresentation: path.as_ptr(), isDirectory: is_dir, relativeToURL: None::<&NSURL>]
+    }
+}
+
+fn url_preserves_path(url: &NSURL, path: &CStr) -> bool {
+    // Leave room for a directory URL's trailing slash, even though it is stripped on output.
+    let mut round_trip = vec![0u8; path.to_bytes_with_nul().len() + 1];
+    let buffer = NonNull::new(round_trip.as_mut_ptr().cast()).unwrap();
+    // SAFETY: `buffer` points to `round_trip.len()` writable bytes.
+    let ok = unsafe { url.getFileSystemRepresentation_maxLength(buffer, round_trip.len()) };
+    ok && CStr::from_bytes_until_nul(&round_trip).is_ok_and(|bytes| bytes == path)
+}
+
+fn nul_in_path(path: &Path) -> Error {
+    Error::Unknown { description: format!("Path {path:?} contains a NUL byte") }
+}
+
 fn delete_using_finder<P: AsRef<Path>>(full_paths: &[P]) -> Result<(), Error> {
-    // AppleScript command to move files (or directories) to Trash looks like
-    //   osascript -e 'tell application "Finder" to delete { POSIX file "file1", POSIX "file2" }'
-    // The `-e` flag is used to execute only one line of AppleScript.
-    let mut command = Command::new("osascript");
-    let posix_files = full_paths
-        .iter()
-        .map(|p| {
-            let path_b = p.as_ref().as_os_str().as_encoded_bytes();
-            match std::str::from_utf8(path_b) {
-                Ok(path_utf8) => format!(r#"POSIX file "{}""#, esc_quote(path_utf8)), // utf-8 path, escape \"
-                Err(_) => format!(r#"POSIX file "{}""#, esc_quote(&percent_encode(path_b))), // binary path, %-encode it and escape \"
-            }
-        })
-        .collect::<Vec<String>>()
-        .join(", ");
-    let script = format!("tell application \"Finder\" to delete {{ {posix_files} }}");
-
-    let argv: Vec<OsString> = vec!["-e".into(), script.into()];
-    command.args(argv);
-
-    // Execute command
-    let result = command.output().map_err(into_unknown)?;
+    let script = finder_script(full_paths)?;
+    let result = Command::new("osascript").args(["-e", &script]).output().map_err(into_unknown)?;
     if !result.status.success() {
         let stderr = String::from_utf8_lossy(&result.stderr);
         match result.status.code() {
@@ -152,32 +163,20 @@ fn delete_using_finder<P: AsRef<Path>>(full_paths: &[P]) -> Result<(), Error> {
     Ok(())
 }
 
-/// std's from_utf8_lossy, but non-utf8 byte sequences are %-encoded instead of being replaced by a special symbol.
-/// Valid utf8, including `%`, are not escaped.
-use std::borrow::Cow;
-fn percent_encode(input: &[u8]) -> Cow<'_, str> {
-    use percent_encoding::percent_encode_byte as b2pc;
-
-    let mut iter = input.utf8_chunks().peekable();
-    if let Some(chunk) = iter.peek() {
-        if chunk.invalid().is_empty() {
-            return Cow::Borrowed(chunk.valid());
-        }
-    } else {
-        return Cow::Borrowed("");
-    };
-
-    let mut res = String::with_capacity(input.len());
-    for chunk in iter {
-        res.push_str(chunk.valid());
-        let invalid = chunk.invalid();
-        if !invalid.is_empty() {
-            for byte in invalid {
-                res.push_str(b2pc(*byte));
+fn finder_script<P: AsRef<Path>>(full_paths: &[P]) -> Result<String, Error> {
+    let posix_files = full_paths
+        .iter()
+        .map(|path| {
+            let path = path.as_ref();
+            let text = path.to_str().ok_or_else(|| Error::ConvertOsString { original: path.as_os_str().to_owned() })?;
+            if text.contains('\0') {
+                return Err(nul_in_path(path));
             }
-        }
-    }
-    Cow::Owned(res)
+            Ok(format!(r#"POSIX file "{}""#, esc_quote(text)))
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", ");
+    Ok(format!("tell application \"Finder\" to delete {{ {posix_files} }}"))
 }
 
 /// Escapes `"` or `\` with `\` for use in AppleScript text

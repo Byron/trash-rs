@@ -1,6 +1,7 @@
 use crate::{Error, TrashContext, TrashItem, TrashItemMetadata, TrashItemSize};
 use std::{
     borrow::Borrow,
+    cell::OnceCell,
     ffi::{c_void, OsStr, OsString},
     os::windows::{ffi::OsStrExt, prelude::*},
     path::{Component, Path, PathBuf, Prefix},
@@ -10,7 +11,7 @@ use windows::Win32::{
     Foundation::*, Storage::EnhancedStorage::*, System::Com::*, System::SystemServices::*, UI::Shell::*,
 };
 use windows::{
-    core::{Interface, HRESULT, PCWSTR, PWSTR},
+    core::{Interface, BOOL, HRESULT, PCWSTR, PWSTR},
     Win32::System::Com::StructuredStorage::PropVariantToBSTR,
 };
 
@@ -94,58 +95,74 @@ fn to_wide_path(path: impl AsRef<OsStr>) -> Vec<u16> {
     path.as_ref().encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// Converts a path to the form accepted by `SHCreateItemFromParsingName`.
-///
-/// Paths reaching this module have been canonicalized with `Path::canonicalize`.
-/// On Windows, this produces verbatim paths, which the shell does not accept.
-/// This function converts them back to ordinary Windows paths:
-///
-/// - Local drive: `\\?\C:\dir\file` becomes `C:\dir\file`.
-/// - Network share: `\\?\UNC\host\share\dir\file` becomes `\\host\share\dir\file`.
-///
-/// Mapped drives resolve to network-share paths during canonicalization.
-/// Other path prefixes are left unchanged.
-/// The result is encoded as a null-terminated UTF-16 string.
-fn to_shell_parsing_name(path: &Path) -> Vec<u16> {
+/// Converts an absolute filesystem path to the ordinary form the Shell accepts.
+/// The parent was canonicalized, so it usually has a `\\?\` or `\\?\UNC\` prefix.
+/// Do not strip that prefix if the ordinary name could refer to a different item.
+fn to_shell_parsing_name(path: &Path) -> Result<Vec<u16>, Error> {
+    let invalid_path = || Error::Os {
+        code: HRESULT::from_win32(ERROR_INVALID_NAME.0).0,
+        description: format!("windows error: cannot safely pass {path:?} to the Shell as an ordinary filesystem path"),
+    };
     let mut components = path.components();
     let mut out = OsString::new();
-    // A separator goes between two name parts, never right after the prefix
-    // (`C:dir` stays drive-relative) or after the root (its backslash is
-    // written by the `RootDir` arm).
-    let mut needs_separator = false;
-    match components.next() {
-        Some(Component::Prefix(prefix)) => match prefix.kind() {
-            Prefix::VerbatimDisk(letter) => out.push(format!("{}:", letter as char)),
-            Prefix::VerbatimUNC(host, share_name) => {
-                out.push(r"\\");
-                out.push(host);
-                out.push(r"\");
-                out.push(share_name);
+    let Some(Component::Prefix(prefix)) = components.next() else { return Err(invalid_path()) };
+    match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+            // `C:` without the root separator would address the current directory on C:.
+            if !matches!(components.next(), Some(Component::RootDir)) {
+                return Err(invalid_path());
             }
-            _ => out.push(prefix.as_os_str()),
-        },
-        Some(component) => {
-            out.push(component.as_os_str());
-            needs_separator = true;
+            out.push(format!(r"{}:\", letter as char));
         }
-        None => {}
+        Prefix::UNC(host, share) | Prefix::VerbatimUNC(host, share) => {
+            let share_name = share.as_encoded_bytes();
+            if !is_ordinary_path_component(host)
+                || !is_ordinary_path_component(share)
+                || share_name.eq_ignore_ascii_case(b"pipe")
+                || share_name.eq_ignore_ascii_case(b"mailslot")
+            {
+                return Err(invalid_path());
+            }
+            out.push(r"\\");
+            out.push(host);
+            out.push(r"\");
+            out.push(share);
+        }
+        _ => return Err(invalid_path()),
     }
+    let mut needs_separator = false;
     for component in components {
         match component {
-            Component::RootDir => {
-                out.push(r"\");
-                needs_separator = false;
-            }
-            component => {
+            Component::RootDir => out.push(r"\"),
+            Component::Normal(name) if is_ordinary_path_component(name) && !is_dos_device_name(name) => {
                 if needs_separator {
                     out.push(r"\");
                 }
-                out.push(component.as_os_str());
+                out.push(name);
                 needs_separator = true;
             }
+            _ => return Err(invalid_path()),
         }
     }
-    to_wide_path(out)
+    Ok(to_wide_path(out))
+}
+
+fn is_ordinary_path_component(name: &OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    // Ordinary parsing can trim a final dot/space or interpret `:` as a stream separator.
+    !name.is_empty()
+        && !matches!(name.last(), Some(b'.' | b' '))
+        && !name.iter().any(|&b| matches!(b, 0..=31 | b'<' | b'>' | b':' | b'"' | b'/' | b'\\' | b'|' | b'?' | b'*'))
+}
+
+fn is_dos_device_name(name: &OsStr) -> bool {
+    // DOS devices remain reserved with an extension or spaces before the first dot.
+    let stem = name.as_encoded_bytes().split(|&b| b == b'.').next().unwrap().trim_ascii_end();
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].iter().any(|device| stem.eq_ignore_ascii_case(device.as_bytes()))
+        || (stem.len() > 3
+            && (stem[..3].eq_ignore_ascii_case(b"COM") || stem[..3].eq_ignore_ascii_case(b"LPT"))
+            // Windows also recognizes the ISO-8859-1 superscript digits ¹, ², and ³.
+            && matches!(&stem[3..], [b'1'..=b'9'] | b"\xc2\xb9" | b"\xc2\xb2" | b"\xc2\xb3"))
 }
 
 #[derive(Clone, Default, Debug)]
@@ -167,18 +184,18 @@ impl TrashContext {
     /// operation flag makes it fail instead. `RecycleItem` leaves such an item where it is and
     /// says why.
     pub(crate) fn delete_specified_canonicalized(&self, full_paths: Vec<PathBuf>) -> Result<(), Error> {
-        ensure_com_initialized();
+        ensure_com_initialized()?;
         let recycle_bin: IShellItem =
             unsafe { SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None) }?;
-        // Every path is looked up before anything is recycled, so a path the shell cannot parse
-        // fails the call with nothing recycled.
+        // Every path is checked and looked up before anything is recycled, so an ambiguous
+        // path or one the Shell cannot parse fails the call with nothing recycled.
         let items = full_paths
             .iter()
             .map(|full_path| {
-                let parsing_name = to_shell_parsing_name(full_path);
-                unsafe { SHCreateItemFromParsingName(PCWSTR(parsing_name.as_ptr()), None) }
+                let parsing_name = to_shell_parsing_name(full_path)?;
+                unsafe { SHCreateItemFromParsingName(PCWSTR(parsing_name.as_ptr()), None) }.map_err(Error::from)
             })
-            .collect::<windows::core::Result<Vec<IShellItem>>>()?;
+            .collect::<Result<Vec<IShellItem>, Error>>()?;
         // An item that cannot be recycled does not keep the others from being recycled.
         let failures: Vec<_> =
             items.iter().filter_map(|item| recycle(item, &recycle_bin).err().map(|err| (item, err.code()))).collect();
@@ -209,7 +226,7 @@ fn recycle(item: &IShellItem, recycle_bin: &IShellItem) -> windows::core::Result
 }
 
 pub fn list() -> Result<Vec<TrashItem>, Error> {
-    ensure_com_initialized();
+    ensure_com_initialized()?;
     unsafe {
         let mut item_vec = Vec::new();
 
@@ -257,7 +274,7 @@ pub fn list() -> Result<Vec<TrashItem>, Error> {
 }
 
 pub fn is_empty() -> Result<bool, Error> {
-    ensure_com_initialized();
+    ensure_com_initialized()?;
     unsafe {
         let recycle_bin: IShellItem = SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)?;
         let pesi: IEnumShellItems = recycle_bin.BindToHandler(None, &BHID_EnumItems)?;
@@ -271,7 +288,7 @@ pub fn is_empty() -> Result<bool, Error> {
 }
 
 pub fn metadata(item: &TrashItem) -> Result<TrashItemMetadata, Error> {
-    ensure_com_initialized();
+    ensure_com_initialized()?;
     let id_as_wide = to_wide_path(&item.id);
     let parsing_name = PCWSTR(id_as_wide.as_ptr());
     let item: IShellItem = unsafe { SHCreateItemFromParsingName(parsing_name, None)? };
@@ -310,7 +327,7 @@ where
     I: IntoIterator,
     <I as IntoIterator>::Item: Borrow<TrashItem>,
 {
-    ensure_com_initialized();
+    ensure_com_initialized()?;
     unsafe {
         let pfo: IFileOperation = CoCreateInstance(&FileOperation as *const _, None, CLSCTX_ALL)?;
         pfo.SetOperationFlags(FOF_NO_UI)?;
@@ -323,7 +340,7 @@ where
             pfo.DeleteItem(&trash_item, None)?;
         }
         if at_least_one {
-            pfo.PerformOperations()?;
+            perform_operations(&pfo, "purge")?;
         }
         Ok(())
     }
@@ -348,7 +365,7 @@ where
             return Err(Error::RestoreCollision { path, remaining_items: items });
         }
     }
-    ensure_com_initialized();
+    ensure_com_initialized()?;
     unsafe {
         let pfo: IFileOperation = CoCreateInstance(&FileOperation as *const _, None, CLSCTX_ALL)?;
         pfo.SetOperationFlags(FOF_NO_UI | FOFX_EARLYFAILURE)?;
@@ -363,10 +380,29 @@ where
             pfo.MoveItem(&trash_item, &orig_folder_shi, PCWSTR(name_wstr.as_ptr()), None)?;
         }
         if !items.is_empty() {
-            pfo.PerformOperations()?;
+            perform_operations(&pfo, "restore")?;
         }
         Ok(())
     }
+}
+
+fn perform_operations(pfo: &IFileOperation, action: &str) -> Result<(), Error> {
+    unsafe {
+        pfo.PerformOperations()?;
+        // The Shell can return success even if it skipped or aborted some operations.
+        check_operations_aborted(pfo.GetAnyOperationsAborted(), action)
+    }
+}
+
+fn check_operations_aborted(aborted: windows::core::Result<BOOL>, action: &str) -> Result<(), Error> {
+    if aborted?.as_bool() {
+        return Err(Error::Unknown {
+            description: format!(
+                "Windows Shell aborted one or more {action} operations; some items may already have been processed"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// The file name of a Recycle Bin item as it was before deletion, extension
@@ -415,21 +451,11 @@ unsafe fn get_date_deleted_unix(item: &IShellItem2) -> Result<i64, Error> {
 
 struct CoInitializer {}
 impl CoInitializer {
-    fn new() -> CoInitializer {
-        //let first = INITIALIZER_THREAD_COUNT.fetch_add(1, Ordering::SeqCst) == 0;
-        #[cfg(all(not(feature = "coinit_multithreaded"), not(feature = "coinit_apartmentthreaded")))]
-        {
-            0 = "THIS IS AN ERROR ON PURPOSE. Either the `coinit_multithreaded` or the `coinit_apartmentthreaded` feature must be specified";
-        }
-        let mut init_mode;
-        #[cfg(feature = "coinit_multithreaded")]
-        {
-            init_mode = COINIT_MULTITHREADED;
-        }
-        #[cfg(feature = "coinit_apartmentthreaded")]
-        {
-            init_mode = COINIT_APARTMENTTHREADED;
-        }
+    fn new() -> Result<Self, Error> {
+        #[cfg(not(any(feature = "coinit_multithreaded", feature = "coinit_apartmentthreaded")))]
+        compile_error!("Either the `coinit_multithreaded` or the `coinit_apartmentthreaded` feature must be specified");
+        let mut init_mode =
+            if cfg!(feature = "coinit_apartmentthreaded") { COINIT_APARTMENTTHREADED } else { COINIT_MULTITHREADED };
 
         // These flags can be combined with either of coinit_multithreaded or coinit_apartmentthreaded.
         if cfg!(feature = "coinit_disable_ole1dde") {
@@ -438,37 +464,43 @@ impl CoInitializer {
         if cfg!(feature = "coinit_speed_over_memory") {
             init_mode |= COINIT_SPEED_OVER_MEMORY;
         }
-        let hr = unsafe { CoInitializeEx(None, init_mode) };
-        if hr.is_err() {
-            panic!("Call to CoInitializeEx failed. HRESULT: {:?}. Consider using `trash` with the feature `coinit_multithreaded`", hr);
-        }
-        CoInitializer {}
+        unsafe { CoInitializeEx(None, init_mode) }.ok().map_err(|err| Error::Os {
+            code: err.code().0,
+            description: format!("windows error: CoInitializeEx failed: {err}"),
+        })?;
+        Ok(Self {})
     }
 }
 impl Drop for CoInitializer {
     fn drop(&mut self) {
-        // TODO: This does not get called because it's a global static.
-        // Is there an atexit in Win32?
+        // Balance every successful CoInitializeEx (including S_FALSE) on the calling thread.
         unsafe {
             CoUninitialize();
         }
     }
 }
 thread_local! {
-    static CO_INITIALIZER: CoInitializer = CoInitializer::new();
+    static CO_INITIALIZER: OnceCell<CoInitializer> = const { OnceCell::new() };
 }
-fn ensure_com_initialized() {
-    CO_INITIALIZER.with(|_| {});
+fn ensure_com_initialized() -> Result<(), Error> {
+    CO_INITIALIZER.with(|initializer| {
+        if initializer.get().is_none() {
+            // Cache only success: a caller can release an incompatible apartment and retry.
+            let _ = initializer.set(CoInitializer::new()?);
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{copy_engine_reason, to_shell_parsing_name};
+    use super::{check_operations_aborted, copy_engine_reason, ensure_com_initialized, to_shell_parsing_name, Error};
     use std::path::Path;
     use windows::{
-        core::HRESULT,
+        core::{BOOL, HRESULT},
         Win32::{
-            Foundation::E_ACCESSDENIED,
+            Foundation::{ERROR_INVALID_NAME, E_ACCESSDENIED, RPC_E_CHANGED_MODE},
+            System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED},
             UI::Shell::{
                 COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_REQUIRES_ELEVATION, COPYENGINE_S_DONT_PROCESS_CHILDREN,
             },
@@ -487,9 +519,57 @@ mod tests {
         assert_eq!(copy_engine_reason(E_ACCESSDENIED), None);
     }
 
+    #[test]
+    fn successful_file_operations_can_still_be_aborted() {
+        for action in ["restore", "purge"] {
+            assert!(check_operations_aborted(Ok(BOOL(0)), action).is_ok());
+            assert!(matches!(
+                check_operations_aborted(Ok(BOOL(1)), action),
+                Err(Error::Unknown { description }) if description.contains(action) && description.contains("aborted")
+            ));
+        }
+        assert!(matches!(
+            check_operations_aborted(Err(E_ACCESSDENIED.into()), "restore"),
+            Err(Error::Os { code, .. }) if code == E_ACCESSDENIED.0
+        ));
+    }
+
+    #[test]
+    fn incompatible_com_apartment_returns_an_error_without_preventing_retry() {
+        std::thread::spawn(|| {
+            let other_mode = if cfg!(feature = "coinit_apartmentthreaded") {
+                COINIT_MULTITHREADED
+            } else {
+                COINIT_APARTMENTTHREADED
+            };
+            {
+                unsafe { CoInitializeEx(None, other_mode) }.ok().unwrap();
+                scopeguard::defer!(unsafe { CoUninitialize() });
+                for _ in 0..2 {
+                    assert!(
+                        matches!(ensure_com_initialized(), Err(Error::Os { code, .. }) if code == RPC_E_CHANGED_MODE.0)
+                    );
+                }
+            }
+            ensure_com_initialized().unwrap();
+            ensure_com_initialized().unwrap();
+        })
+        .join()
+        .unwrap();
+    }
+
     fn convert(path: &str) -> String {
-        let wide = to_shell_parsing_name(Path::new(path));
+        let wide = to_shell_parsing_name(Path::new(path)).unwrap();
+        assert_eq!(wide.last(), Some(&0));
         String::from_utf16(&wide[..wide.len() - 1]).unwrap()
+    }
+
+    fn assert_rejected(path: &str) {
+        let result = to_shell_parsing_name(Path::new(path));
+        assert!(
+            matches!(result, Err(Error::Os { code, .. }) if code == HRESULT::from_win32(ERROR_INVALID_NAME.0).0),
+            "{path:?}: {result:?}"
+        );
     }
 
     #[test]
@@ -506,15 +586,9 @@ mod tests {
     }
 
     #[test]
-    fn non_verbatim_paths_are_unchanged() {
+    fn ordinary_absolute_paths_are_unchanged() {
         assert_eq!(convert(r"C:\dir\file.txt"), r"C:\dir\file.txt");
         assert_eq!(convert(r"\\host\share\dir\file.txt"), r"\\host\share\dir\file.txt");
-        assert_eq!(convert(r"dir\file.txt"), r"dir\file.txt");
-    }
-
-    #[test]
-    fn empty_path_stays_empty() {
-        assert_eq!(convert(""), "");
     }
 
     #[test]
@@ -531,14 +605,61 @@ mod tests {
     }
 
     #[test]
-    fn drive_relative_path_gets_no_separator_after_the_colon() {
-        assert_eq!(convert(r"C:dir\file.txt"), r"C:dir\file.txt");
+    fn relative_and_device_paths_are_rejected() {
+        for path in [
+            "",
+            r"dir\file.txt",
+            r"\dir\file.txt",
+            r"C:stream",
+            r"\\?\C:",
+            r"\\?\pictures\file.txt",
+            r"\\.\pipe\name",
+            r"\\?\UNC\host\PiPe\name",
+            r"\\?\UNC\host\mailslot\name",
+        ] {
+            assert_rejected(path);
+        }
     }
 
     #[test]
-    fn other_verbatim_and_device_prefixes_are_unchanged() {
-        assert_eq!(convert(r"\\?\pictures\file.txt"), r"\\?\pictures\file.txt");
-        assert_eq!(convert(r"\\.\pipe\name"), r"\\.\pipe\name");
+    fn ambiguous_names_are_rejected_before_shell_lookup() {
+        for path in [
+            r"\\?\C:\dir\file.txt.",
+            r"\\?\C:\dir\file.txt ",
+            r"\\?\C:\dir.\file.txt",
+            r"\\?\C:\dir \file.txt",
+            r"\\?\C:\dir\..\file.txt",
+            r"\\?\C:\dir\file.txt:stream",
+            r"\\?\C:\dir\file.txt::$DATA",
+            r"\\?\C:\dir/subdir\file.txt",
+            "\\\\?\\C:\\dir\\file.txt\0suffix",
+            r"\\?\UNC\host\share\file.txt ",
+            r"\\?\UNC\host\share.\file.txt",
+            r"\\?\UNC\.\share\file.txt",
+        ] {
+            assert_rejected(path);
+        }
+    }
+
+    #[test]
+    fn dos_device_names_are_rejected_but_similar_filenames_are_not() {
+        for name in [
+            "CoN.txt",
+            "PRN",
+            "AUX .txt",
+            "NUL.tar.gz",
+            "CONIN$",
+            "CONOUT$.txt",
+            "com1.txt",
+            "LPT9",
+            "COM².txt",
+            "lpt¹",
+        ] {
+            assert_rejected(&format!(r"\\?\C:\dir\{name}"));
+        }
+        for name in ["COM10.txt", "AUXiliary.txt", "LPT²extra", ".nul", "space .txt"] {
+            assert_eq!(convert(&format!(r"\\?\C:\dir\{name}")), format!(r"C:\dir\{name}"));
+        }
     }
 
     #[test]
