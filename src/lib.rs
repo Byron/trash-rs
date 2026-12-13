@@ -93,7 +93,8 @@ impl TrashContext {
     /// Moves a single file or directory to the Trash or Recycle Bin.
     ///
     /// A symbolic link is moved without moving its target. The Portal backend does not support
-    /// trashing symbolic links.
+    /// trashing symbolic links. The Freedesktop backend leaves a symbolic link in place and
+    /// returns an error if moving the link would cross a filesystem boundary.
     ///
     /// Paths ending in `..` are rejected. Pass the directory you intend to move explicitly.
     ///

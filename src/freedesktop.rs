@@ -582,7 +582,7 @@ fn move_items_no_replace(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result
     let src = src.as_ref();
     let dst = dst.as_ref();
 
-    try_creating_placeholders(src, dst)?;
+    let file_type = try_creating_placeholders(src, dst)?;
 
     // Try to rename first (fastest option for same filesystem)
     let Err(e) = std::fs::rename(src, dst) else { return Ok(()) };
@@ -591,38 +591,37 @@ fn move_items_no_replace(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result
     if !needs_cross_device_copy {
         return Err((src.to_owned(), e));
     }
+    if file_type.is_symlink() {
+        // Copying a symlink this way would copy its target instead of the link.
+        fs::remove_file(dst).map_err(|e| (dst.to_owned(), e))?;
+        return Err((src.to_owned(), e));
+    }
 
     debug!("Cross-device move detected, falling back to copy+delete for {:?}", src);
 
-    // Copy the file/directory
-    if src.is_dir() {
+    if file_type.is_dir() {
         copy_dir_all(src, dst)?;
-    } else {
-        std::fs::copy(src, dst).map_err(|e| (src.to_owned(), e))?;
-    }
-
-    // Remove the source
-    if src.is_dir() {
         std::fs::remove_dir_all(src).map_err(|e| (src.to_owned(), e))?;
     } else {
+        std::fs::copy(src, dst).map_err(|e| (src.to_owned(), e))?;
         std::fs::remove_file(src).map_err(|e| (src.to_owned(), e))?;
     }
 
     Ok(())
 }
 
-fn try_creating_placeholders(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<(), FsError> {
+fn try_creating_placeholders(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<fs::FileType, FsError> {
     let src = src.as_ref();
     let dst = dst.as_ref();
-    let metadata = src.symlink_metadata().map_err(|e| (src.to_owned(), e))?;
-    if metadata.is_dir() {
+    let file_type = src.symlink_metadata().map_err(|e| (src.to_owned(), e))?.file_type();
+    if file_type.is_dir() {
         // NOTE create_dir fails if the directory already exists
         std::fs::create_dir(dst).map_err(|e| (dst.to_owned(), e))?;
     } else {
         // Symlink or file
         OpenOptions::new().create_new(true).write(true).open(dst).map_err(|e| (dst.to_owned(), e))?;
     }
-    Ok(())
+    Ok(file_type)
 }
 
 /// Helper function to recursively copy a directory

@@ -315,6 +315,42 @@ async fn trash_falls_back_to_home_when_mount_root_is_not_writable() {
     assert!(!c.path_exists("/volume/.Trash-65534").await, "per-UID trash must not be created on the unwritable root");
 }
 
+#[tokio::test]
+#[ignore = "requires a working Docker daemon and privileged containers"]
+#[serial]
+async fn trash_leaves_symlinks_in_place_when_home_trash_is_on_another_filesystem() {
+    let c = TestContainer::start().await;
+
+    c.exec_ok(
+        "mkdir -p /volume /home/u && \
+         mount -t tmpfs -o mode=0755 tmpfs /volume && \
+         mkdir -p /volume/source/target-dir && \
+         printf 'original contents\\n' > /volume/source/target-file && \
+         ln -s target-file /volume/source/file-link && \
+         ln -s target-dir /volume/source/dir-link && \
+         ln -s missing /volume/source/broken-link && \
+         chown -R nobody:nogroup /volume/source /home/u",
+    )
+    .await;
+
+    for (link, target) in [("file-link", "target-file"), ("dir-link", "target-dir"), ("broken-link", "missing")] {
+        let source = format!("/volume/source/{link}");
+        let code = c
+            .exec_cmd(&format!("runuser -u nobody -- env HOME=/home/u XDG_DATA_HOME= {HELPER_PATH} delete {source}"))
+            .await;
+        assert_eq!(code, 1, "{link}: cross-filesystem trashing should fail");
+        c.exec_ok(&format!("readlink {source} | grep -Fxq {target}")).await;
+    }
+
+    c.exec_ok("grep -Fxq 'original contents' /volume/source/target-file && test -d /volume/source/target-dir").await;
+    let trash = "/home/u/.local/share/Trash";
+    c.exec_ok(&format!(
+        "test -d {trash}/files && test -d {trash}/info && \
+         test -z \"$(ls -A {trash}/files)\" && test -z \"$(ls -A {trash}/info)\""
+    ))
+    .await;
+}
+
 /// A regular file at the per-UID trash path causes AlreadyExists, not
 /// PermissionDenied. Such errors must be returned rather than using home trash.
 #[tokio::test]
