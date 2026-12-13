@@ -1,43 +1,31 @@
+# trash
 
 [![Crates.io](https://img.shields.io/crates/v/trash?color=mediumvioletred)](https://crates.io/crates/trash)
 [![Docs.rs](https://docs.rs/trash/badge.svg)](https://docs.rs/trash)
-[![CI](https://github.com/Byron/trash-rs/actions/workflows/rust.yml/badge.svg)](https://github.com/Byron/trash-rs/actions/workflows/rust.yml)
 
+**This crate is unmaintained.** `5.4.2` is the final planned release. No further bug fixes, security fixes, or support are planned. Existing releases remain available on crates.io, and the source remains available under the MIT license. If you need ongoing support, plan to use a maintained alternative or maintain a fork.
 
 ## About
 
-The `trash` is a Rust library for moving files and folders to the operating system's Recycle Bin or Trash or Rubbish Bin or what have you :D
+`trash` moves files and directories to the operating system's Trash or Recycle Bin. It supports Windows, macOS, and the Freedesktop Trash specification on Linux, FreeBSD, OpenBSD, NetBSD, and DragonFly BSD. The optional XDG Desktop Portal backend is available on Linux and FreeBSD.
 
-The library supports Windows, macOS, XDG Desktop Portal, and all FreeDesktop Trash compliant environments (including GNOME, KDE, XFCE, and more).
-See more about the FreeDesktop Trash implementation in the `freedesktop.rs` file.
+See the API documentation for [Linux](https://docs.rs/trash/latest/trash/), [macOS](https://docs.rs/trash/latest/aarch64-apple-darwin/trash/), or [Windows](https://docs.rs/trash/latest/x86_64-pc-windows-msvc/trash/) for feature selection and platform-specific behavior.
 
 ## Usage
 
 ```toml
 # In Cargo.toml
 [dependencies]
-trash = "3"
+trash = "5.4.2"
 ```
 
 ```rust
 // In main.rs
-use std::fs::File;
-use trash;
-
-fn main() {
-    // Let's create and remove a single file
-    File::create_new("remove-me").unwrap();
-    trash::delete("remove-me").unwrap();
-    assert!(File::open("remove-me").is_err());
-
-    // Now let's remove multiple files at once
-    let the_others = ["remove-me-too", "dont-forget-about-me-either"];
-    for name in the_others.iter() {
-        File::create_new(name).unwrap();
-    }
-    trash::delete_all(&the_others).unwrap();
-    for name in the_others.iter() {
-        assert!(File::open(name).is_err());
-    }
+fn main() -> Result<(), trash::Error> {
+    trash::delete("file.txt")?;
+    trash::delete_all(["old.log", "old-folder"])?;
+    Ok(())
 }
 ```
+
+`delete_all` is not atomic: if it returns an error, some items may already be in the trash. On Windows and with the Freedesktop backend, `trash::os_limited` can list and restore items or purge them permanently.

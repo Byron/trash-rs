@@ -1,23 +1,10 @@
-//! This crate provides functions that allow moving files to the operating system's Recycle Bin or
-//! Trash, or the equivalent.
+//! Move files and directories to the operating system's Trash or Recycle Bin.
 //!
-//! Furthermore on Linux and on Windows additional functions are available from the `os_limited`
-//! module.
+//! **This crate is unmaintained.** `5.4.2` is the final planned release. No further fixes,
+//! including security fixes, are planned. The source remains available under the MIT license.
 //!
-//! ### Potential UB on Linux and FreeBSD
-//!
-//! When querying information about mount points, non-threadsafe versions of `libc::getmnt(info|ent)` are
-//! used which can cause UB if another thread calls into the same function, _probably_ only if the mountpoints
-//! changed as well.
-//!
-//! To neutralize the issue, the respective function in this crate has been made thread-safe with a Mutex.
-//!
-//! **If your crate calls into the aforementioned methods directly or indirectly from other threads,
-//! rather not use this crate.**
-//!
-//! As the handling of UB is clearly a trade-off and certainly goes against the zero-chance-of-UB goal
-//! of the Rust community, please interact with us [in the tracking issue](https://github.com/Byron/trash-rs/issues/42)
-//! to help find a more permanent solution.
+//! On Windows and with the Freedesktop backend, `os_limited` also provides functions to list,
+//! inspect, restore, and permanently purge trash entries.
 //!
 //! ### Notes on the two Linux implementations
 //!
@@ -44,7 +31,7 @@
 
 use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use std::fmt;
 use std::{env::current_dir, error};
@@ -106,12 +93,13 @@ impl TrashContext {
         Self { platform_specific: platform::PlatformTrashContext::new() }
     }
 
-    /// Removes a single file or directory.
+    /// Moves a single file or directory to the Trash or Recycle Bin.
     ///
-    /// When a symbolic link is provided to this function, the symbolic link will be removed* and the link
-    /// target will be kept intact*.
+    /// A symbolic link is moved without moving its target. The Portal backend does not support
+    /// trashing symbolic links. The Freedesktop backend leaves a symbolic link in place and
+    /// returns an error if moving the link would cross a filesystem boundary.
     ///
-    /// \* **[Trashing symbolic links is not supported on the Portal backend feature]**
+    /// Paths ending in `..` are rejected. Pass the directory you intend to move explicitly.
     ///
     /// # Example
     ///
@@ -126,12 +114,11 @@ impl TrashContext {
         self.delete_all(&[path])
     }
 
-    /// Removes all files/directories specified by the collection of paths provided as an argument.
+    /// Moves the specified files and directories to the Trash or Recycle Bin.
     ///
-    /// When a symbolic link is provided to this function, the symbolic link will be removed* and the link
-    /// target will be kept intact*.
-    ///
-    /// \* **[Trashing symbolic links is not supported on the Portal backend feature]**
+    /// See [`Self::delete`] for path handling. A path ending in `..` is rejected before any item is
+    /// moved. Once the backend starts moving items, the batch is not atomic: an error does not mean
+    /// that all items are still in their original locations.
     ///
     /// # Example
     ///
@@ -314,8 +301,12 @@ where
     paths
         .map(|x| {
             let target_ref = x.as_ref();
-            if target_ref.as_os_str().is_empty() {
-                return Err(Error::CanonicalizePath { original: target_ref.to_owned() });
+            let invalid_path = || Error::CanonicalizePath { original: target_ref.to_owned() };
+            // Parent-only canonicalization would otherwise target `child` for `child/..`.
+            if target_ref.as_os_str().is_empty()
+                || matches!(target_ref.components().next_back(), Some(Component::ParentDir))
+            {
+                return Err(invalid_path());
             }
             let target = if target_ref.is_relative() {
                 let curr_dir = current_dir()
@@ -325,14 +316,10 @@ where
                 target_ref.to_owned()
             };
             let parent = target.parent().ok_or(Error::TargetedRoot)?;
+            let file_name = target.file_name().ok_or_else(invalid_path)?;
             let canonical_parent =
                 parent.canonicalize().map_err(|_| Error::CanonicalizePath { original: parent.to_owned() })?;
-            if let Some(file_name) = target.file_name() {
-                Ok(canonical_parent.join(file_name))
-            } else {
-                // `file_name` is none if the path ends with `..`
-                Ok(canonical_parent)
-            }
+            Ok(canonical_parent.join(file_name))
         })
         .collect::<Result<Vec<_>, _>>()
 }
@@ -582,13 +569,15 @@ pub mod os_limited {
     /// Basic usage:
     ///
     /// ```
-    /// use std::fs::File;
-    /// use trash::os_limited::{list, restore_all};
+    /// use trash::{delete, os_limited::{list, restore_all}};
     ///
-    /// let filename = "trash-restore_all-example";
-    /// File::create_new(filename).unwrap();
-    /// restore_all(list().unwrap().into_iter().filter(|x| x.name == filename)).unwrap();
-    /// std::fs::remove_file(filename).unwrap();
+    /// let file = tempfile::Builder::new().prefix("trash-restore-example-")
+    ///     .tempfile_in(".").unwrap().into_temp_path();
+    /// let name = file.file_name().unwrap();
+    /// delete(&file).unwrap();
+    /// let item = list().unwrap().into_iter().find(|item| item.name == name).unwrap();
+    /// restore_all([item]).unwrap();
+    /// assert!(file.exists());
     /// ```
     ///
     /// Retry restoring when encountering [`RestoreCollision`] error:

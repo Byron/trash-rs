@@ -1,5 +1,7 @@
 use std::fs::{create_dir, File};
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use log::trace;
 
@@ -152,30 +154,30 @@ fn create_remove_single_file_invalid_utf8() {
 
 #[test]
 fn recursive_file_deletion() {
-    let parent_dir = Path::new("remove-me");
-    let dir1 = parent_dir.join("dir1");
-    let dir2 = parent_dir.join("dir2");
+    let parent_dir = tempfile::tempdir_in(".").unwrap();
+    let dir1 = parent_dir.path().join("dir1");
+    let dir2 = parent_dir.path().join("dir2");
     std::fs::create_dir_all(&dir1).unwrap();
     std::fs::create_dir_all(&dir2).unwrap();
     File::create_new(dir1.join("same-name")).unwrap();
     File::create_new(dir2.join("same-name")).unwrap();
 
-    trash::delete(parent_dir).unwrap();
-    assert!(!parent_dir.exists());
+    trash::delete(parent_dir.path()).unwrap();
+    assert!(!parent_dir.path().exists());
 }
 
 #[test]
 fn recursive_file_with_content_deletion() {
-    let parent_dir = Path::new("remove-me-content");
-    let dir1 = parent_dir.join("dir1");
-    let dir2 = parent_dir.join("dir2");
+    let parent_dir = tempfile::tempdir_in(".").unwrap();
+    let dir1 = parent_dir.path().join("dir1");
+    let dir2 = parent_dir.path().join("dir2");
     std::fs::create_dir_all(&dir1).unwrap();
     std::fs::create_dir_all(&dir2).unwrap();
     File::create_new(dir1.join("same-name")).unwrap();
     std::fs::write(dir2.join("same-name"), b"some content").unwrap();
 
-    trash::delete(parent_dir).unwrap();
-    assert!(!parent_dir.exists());
+    trash::delete(parent_dir.path()).unwrap();
+    assert!(!parent_dir.path().exists());
 }
 
 /// A file the shell refuses to recycle comes back as `Error::Os` carrying the

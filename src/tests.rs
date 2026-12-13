@@ -21,6 +21,23 @@ mod utils {
 
 pub use utils::{get_unique_name, init_logging};
 
+#[test]
+fn delete_all_rejects_terminal_parent_component_before_moving_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first");
+    std::fs::File::create_new(&first).unwrap();
+    let child = dir.path().join("child");
+    std::fs::create_dir(&child).unwrap();
+    let ambiguous = child.join("..");
+
+    assert!(matches!(
+        crate::delete_all([&first, &ambiguous]),
+        Err(crate::Error::CanonicalizePath { original }) if original == ambiguous
+    ));
+    assert!(first.is_file());
+    assert!(child.is_dir());
+}
+
 #[cfg(any(
     target_os = "windows",
     all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "freedesktop")
@@ -29,11 +46,11 @@ mod os_limited {
     use super::{get_unique_name, init_logging};
     use serial_test::serial;
     use std::collections::{hash_map::Entry, HashMap};
-    use std::ffi::{OsStr, OsString};
+    use std::ffi::OsString;
     use std::fs::File;
 
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    use std::os::unix::ffi::OsStringExt;
+    use std::{ffi::OsStr, os::unix::ffi::OsStringExt};
 
     use crate as trash;
 

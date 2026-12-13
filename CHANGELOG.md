@@ -5,6 +5,48 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+This is the final planned release of `trash`. The crate is unmaintained: no further bug fixes, security fixes, or support are planned. Existing releases and the MIT-licensed source remain available.
+
+### Bug Fixes
+
+- <csr-id-6ad3d81906800c06313863d81eb4bbf565ff178e/> clean up runtime and Linux test dependencies
+  <!-- agent -->
+  Drop dependencies made unnecessary by the path and mount changes. Update testcontainers so the Linux tests no longer depend on vulnerable tokio-tar.
+- <csr-id-895b0a69403deeee5b4f43a6648d3f956f943fdf/> preserve trash target identity and report platform failures
+  <!-- agent -->
+  Resolve per-volume Freedesktop receipts against the source volume and stop using shared libc mount-table buffers. Reject ambiguous delete targets across backends, and return errors for aborted Shell operations and COM initialization failures.
+- <csr-id-2b77ec2dcd8f10174887003fc9500f04b26d9e36/> leave symlinks in place on cross-filesystem trash moves
+  <!-- agent -->
+  Do not copy a symbolic link through the cross-device fallback, which would copy its target and lose the link. Remove the reserved trash slot and let receipt cleanup run. Exercise regular-file, directory, and broken links against a separate tmpfs in CI.
+- <csr-id-a44883e2eaa00136411a6882daaf22cb711bac60/> restore directory symlinks without following them
+  <!-- agent -->
+  Read trash payload metadata without following the final symlink so restore reserves a file rather than a directory for a link. Cover restoration of a link to an existing directory with an isolated trash fixture.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 5 commits contributed to the release.
+- 4 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 0 issues like '(#ID)' were seen in commit messages
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **Uncategorized**
+  - The final commit ([`7663d8f`](https://github.com/Byron/trash-rs/commit/7663d8f31202bdef4587b3c85710eff0310b71c9))
+  - Leave symlinks in place on cross-filesystem trash moves ([`2b77ec2`](https://github.com/Byron/trash-rs/commit/2b77ec2dcd8f10174887003fc9500f04b26d9e36))
+  - Restore directory symlinks without following them ([`a44883e`](https://github.com/Byron/trash-rs/commit/a44883e2eaa00136411a6882daaf22cb711bac60))
+  - Clean up runtime and Linux test dependencies ([`6ad3d81`](https://github.com/Byron/trash-rs/commit/6ad3d81906800c06313863d81eb4bbf565ff178e))
+  - Preserve trash target identity and report platform failures ([`895b0a6`](https://github.com/Byron/trash-rs/commit/895b0a69403deeee5b4f43a6648d3f956f943fdf))
+
+</details>
+
 ## 5.4.1 (2026-12-13)
 
 ### Bug Fixes
@@ -16,14 +58,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recycle an item, `DeleteItem` deletes it permanently instead:
   
   - A file larger than the Recycle Bin may hold: `FOF_WANTNUKEWARNING`, which
-    partially overrides the `FOF_NOCONFIRMATION` in `FOF_NO_UI`, makes the
-    shell ask "This file is too big to recycle. Do you want to permanently
-    delete it?" in a modal dialog. `PerformOperations` waits for the answer,
-    forever in a process whose windows nobody sees, such as a service, a CI
-    job or an SSH session, and the other items of the call wait with it.
-    Answering yes deletes the file.
+  partially overrides the `FOF_NOCONFIRMATION` in `FOF_NO_UI`, makes the
+  shell ask "This file is too big to recycle. Do you want to permanently
+  delete it?" in a modal dialog. `PerformOperations` waits for the answer,
+  forever in a process whose windows nobody sees, such as a service, a CI
+  job or an SSH session, and the other items of the call wait with it.
+  Answering yes deletes the file.
   - A file on a network share, which has no Recycle Bin: deleted permanently
-    without asking, and `delete` returns `Ok(())`.
+  without asking, and `delete` returns `Ok(())`.
   
   No operation flags make `DeleteItem` either recycle or fail: without
   `FOF_WANTNUKEWARNING`, or with `FOFX_RECYCLEONDELETE`, the oversized file is
@@ -35,8 +77,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cannot recycle stays where it is, and the error names it and gives the
   shell's reason, for example
   
-      windows error: E:\data\big.bin: the item is too large for the Recycle Bin (0x80270037)
-      windows error: \\nas\share\file.txt: the Recycle Bin could not be found or is unavailable (0x8027003a)
+  windows error: E:\data\big.bin: the item is too large for the Recycle Bin (0x80270037)
+  windows error: \\nas\share\file.txt: the Recycle Bin could not be found or is unavailable (0x8027003a)
   
   As before, an item that cannot be recycled does not keep the others from
   being recycled, the first failure is reported with the number of further
@@ -75,7 +117,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 8 commits contributed to the release over the course of 7 calendar days.
+- 9 commits contributed to the release over the course of 7 calendar days.
 - 26 days passed between releases.
 - 4 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 1 unique issue was worked on: [#170](https://github.com/Byron/trash-rs/issues/170)
@@ -89,6 +131,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[#170](https://github.com/Byron/trash-rs/issues/170)**
   - Store mount-relative paths in per-volume trash ([`296f2ac`](https://github.com/Byron/trash-rs/commit/296f2acc37886d986b1c224b7e38817726560015))
 - **Uncategorized**
+  - Release trash v5.4.1 ([`54b2d86`](https://github.com/Byron/trash-rs/commit/54b2d86b814412f83336621d8405ac21bc50cf4a))
   - Merge pull request #173 from Byron/fix/windows-never-delete-permanently ([`f98f7f3`](https://github.com/Byron/trash-rs/commit/f98f7f32ec6bafc3aa8d882215e856b670e508f8))
   - Review ([`7d80371`](https://github.com/Byron/trash-rs/commit/7d803714b15f2413478d53e1f5fd5da1ce5d3daa))
   - Merge pull request #172 from Byron/per-volume-trash-paths ([`71e2d56`](https://github.com/Byron/trash-rs/commit/71e2d565b522c4deb0a1356c8256d46b46c1553a))
@@ -1963,3 +2006,19 @@ All previous 2.0.* releases which contained this function were yanked from crate
   - Initial ([`4c23314`](https://github.com/Byron/trash-rs/commit/4c233148288711419a04fdfa96e36dcb77f0469f))
 
 </details>
+
+## 5.4.2
+
+This is the final planned release of `trash`. The crate is unmaintained: no further bug fixes, security fixes, or support are planned. Existing releases and the MIT-licensed source remain available.
+
+### Fixed
+
+- Reject delete paths ending in `..` before moving any items. Previously a path like `child/..` could move `child` instead of the requested directory.
+- Resolve relative Freedesktop trash receipts against their source volume, even when the trash directory is a separate mount ([#174](https://github.com/Byron/trash-rs/issues/174)).
+- Stop using shared libc mount-table buffers on Linux and BSD, removing the thread-safety hazard described in [#42](https://github.com/Byron/trash-rs/issues/42). Mount paths with non-UTF-8 bytes are preserved.
+- On macOS, stop substituting percent escapes for non-UTF-8 path bytes. Finder rejects paths it cannot represent; `NsFileManager` uses file URLs that preserve the original bytes.
+- On Windows, reject deletion paths that the Shell could reinterpret as a different item, such as names with trailing dots or spaces. Report aborted restore and purge batches as errors, and return a structured error instead of panicking if COM initialization fails.
+
+### Changed
+
+- Updated the Linux container-test dependency to remove the vulnerable `tokio-tar` dev dependency. The library's minimum Rust version remains unchanged.

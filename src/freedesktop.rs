@@ -8,7 +8,7 @@
 
 use std::{
     borrow::{Borrow, Cow},
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, ErrorKind, Write},
@@ -72,22 +72,15 @@ impl TrashContext {
 }
 
 pub fn list() -> Result<Vec<TrashItem>, Error> {
-    let EvaluatedTrashFolders { trash_folders, home_error, sorted_mount_points } = eval_trash_folders()?;
+    Ok(list_trash_folders(eval_trash_folders()?))
+}
 
+fn list_trash_folders(EvaluatedTrashFolders { trash_folders, home_error }: EvaluatedTrashFolders) -> Vec<TrashItem> {
     if trash_folders.is_empty() {
         warn!("No trash folder was found. The error when looking for the 'home trash' was: {:?}", home_error);
-        return Ok(vec![]);
     }
-    let home = home_trash().ok();
-    // List all items from the set of trash folders
     let mut result = Vec::new();
-    for folder in &trash_folders {
-        // Read the info files for every file
-        let top_dir = if home.as_ref() == Some(folder) {
-            folder.parent().expect("home trash has a data directory")
-        } else {
-            get_first_topdir_containing_path(folder, &sorted_mount_points)
-        };
+    for (folder, base) in trash_folders {
         let info_folder = folder.join("info");
         if !info_folder.is_dir() {
             warn!("The path {:?} did not point to a directory, skipping this trash folder.", info_folder);
@@ -173,7 +166,7 @@ pub fn list() -> Result<Vec<TrashItem>, Error> {
                         warn!("Invalid original path in {:?}", info_path);
                         continue 'trash_item;
                     }
-                    let path = if path.is_relative() { top_dir.join(path) } else { path };
+                    let path = if path.is_relative() { base.join(path) } else { path };
                     name = path.file_name().map(OsStr::to_owned);
                     original_parent = path.parent().map(Path::to_owned);
                 } else if key == "DeletionDate" && !date_seen {
@@ -217,7 +210,7 @@ pub fn list() -> Result<Vec<TrashItem>, Error> {
             }
         }
     }
-    Ok(result)
+    result
 }
 
 pub fn is_empty() -> Result<bool, Error> {
@@ -247,7 +240,7 @@ pub fn is_empty() -> Result<bool, Error> {
 }
 
 pub fn trash_folders() -> Result<HashSet<PathBuf>, Error> {
-    let EvaluatedTrashFolders { trash_folders, home_error, .. } = eval_trash_folders()?;
+    let EvaluatedTrashFolders { trash_folders, home_error } = eval_trash_folders()?;
 
     if trash_folders.is_empty() {
         return match home_error {
@@ -258,21 +251,29 @@ pub fn trash_folders() -> Result<HashSet<PathBuf>, Error> {
         };
     }
 
-    Ok(trash_folders)
+    Ok(trash_folders.into_keys().collect())
 }
 
 struct EvaluatedTrashFolders {
-    trash_folders: HashSet<PathBuf>,
+    // Trash directory -> base for relative paths in its receipts.
+    trash_folders: HashMap<PathBuf, PathBuf>,
     home_error: Option<Error>,
-    sorted_mount_points: Vec<MountPoint>,
 }
 
 fn eval_trash_folders() -> Result<EvaluatedTrashFolders, Error> {
-    let mut trash_folders = HashSet::new();
-    // Get home trash folder and add it to the set of trash folders.
-    // It may not exist and that's completely fine as long as there are other trash folders.
+    let uid = unsafe { libc::getuid() };
+    discover_trash_folders(home_trash(), &get_sorted_mount_points()?, uid)
+}
+
+fn discover_trash_folders(
+    home: Result<PathBuf, Error>,
+    mount_points: &[PathBuf],
+    uid: u32,
+) -> Result<EvaluatedTrashFolders, Error> {
+    let mut trash_folders = HashMap::new();
+    // The home trash may not exist as long as there are other trash folders.
     let home_error;
-    match home_trash() {
+    match home {
         Ok(home_trash) => {
             if !home_trash.is_dir() {
                 home_error = Some(Error::Unknown {
@@ -281,7 +282,8 @@ fn eval_trash_folders() -> Result<EvaluatedTrashFolders, Error> {
                             .into(),
                 });
             } else {
-                trash_folders.insert(home_trash);
+                let data_dir = home_trash.parent().expect("home trash has a data directory").to_owned();
+                trash_folders.insert(home_trash, data_dir);
                 home_error = None;
             }
         }
@@ -290,19 +292,16 @@ fn eval_trash_folders() -> Result<EvaluatedTrashFolders, Error> {
         }
     }
 
-    // Get all mount-points and attempt to find a trash folder in each adding them to the SET of
-    // trash folders when found one.
-    let uid = unsafe { libc::getuid() };
-    let sorted_mount_points = get_sorted_mount_points()?;
-    for mount in &sorted_mount_points {
-        execute_on_mounted_trash_folders(uid, &mount.mnt_dir, false, false, |trash_path| {
-            trash_folders.insert(trash_path);
+    // Keep the source volume as the base, even when the trash directory is itself a mount point.
+    for mount in mount_points {
+        execute_on_mounted_trash_folders(uid, mount, false, false, |trash_path| {
+            trash_folders.entry(trash_path).or_insert_with(|| mount.clone());
             Ok(())
         })
         .map_err(|(p, e)| fs_error(p, e))?;
     }
 
-    Ok(EvaluatedTrashFolders { trash_folders, home_error, sorted_mount_points })
+    Ok(EvaluatedTrashFolders { trash_folders, home_error })
 }
 pub fn metadata(item: &TrashItem) -> Result<TrashItemMetadata, Error> {
     // When purging an item the "in-trash" filename must be parsed from the trashinfo filename
@@ -310,8 +309,7 @@ pub fn metadata(item: &TrashItem) -> Result<TrashItemMetadata, Error> {
     let info_file = &item.id;
 
     let file = restorable_file_in_trash_from_info_file(info_file);
-    ensure_virtually_exists(&file)?;
-    let metadata = fs::symlink_metadata(&file).map_err(|e| fs_error(&file, e))?;
+    let metadata = trash_file_metadata(&file)?;
     let is_dir = metadata.is_dir();
     let size = if is_dir {
         TrashItemSize::Entries(fs::read_dir(&file).map_err(|e| fs_error(&file, e))?.count())
@@ -321,28 +319,15 @@ pub fn metadata(item: &TrashItem) -> Result<TrashItemMetadata, Error> {
     Ok(TrashItemMetadata { size })
 }
 
-/// The path points to:
-/// - existing file | directory | symlink => Ok(true)
-/// - broken symlink => Ok(true)
-/// - nothing => Ok(false)
-/// - I/O Error => Err(Io)
-#[inline]
-fn virtually_exists(path: &Path) -> std::io::Result<bool> {
-    Ok(path.try_exists()? || path.is_symlink())
-}
-
-const MISSING_TRASH_FILE: &str = "trash item referenced by .trashinfo is missing from trash/files";
-
-/// Ensures the path virtually exists, returning an error if it does not.
-/// This is used instead of `assert!` to gracefully handle cases where the trash file
-/// referenced by a `.trashinfo` file is missing from the `files` directory.
-#[inline]
-fn ensure_virtually_exists(path: &Path) -> Result<(), Error> {
-    if virtually_exists(path).map_err(|e| fs_error(path, e))? {
-        Ok(())
-    } else {
-        Err(fs_error(path, std::io::Error::new(std::io::ErrorKind::NotFound, MISSING_TRASH_FILE)))
-    }
+fn trash_file_metadata(path: &Path) -> Result<fs::Metadata, Error> {
+    fs::symlink_metadata(path).map_err(|error| {
+        let error = if error.kind() == ErrorKind::NotFound {
+            std::io::Error::new(ErrorKind::NotFound, "trash item referenced by .trashinfo is missing from trash/files")
+        } else {
+            error
+        };
+        fs_error(path, error)
+    })
 }
 
 pub fn purge_all<I>(items: I) -> Result<(), Error>
@@ -400,14 +385,14 @@ where
         // that either there's a bug in this code or the target system didn't follow
         // the specification.
         let file = restorable_file_in_trash_from_info_file(info_file);
-        ensure_virtually_exists(&file)?;
+        let metadata = trash_file_metadata(&file)?;
         // TODO add option to forcefully replace any target at the restore location
         // if it already exists.
         let original_path = item.original_path();
         // Make sure the parent exists so that `create_dir` doesn't faile due to that.
         std::fs::create_dir_all(&item.original_parent).map_err(|e| fs_error(&item.original_parent, e))?;
         let mut collision = false;
-        if file.is_dir() {
+        if metadata.is_dir() {
             // NOTE create_dir_all succeeds when the path already exist but create_dir
             // fails with `std::io::ErrorKind::AlreadyExists`.
             if let Err(e) = std::fs::create_dir(&original_path) {
@@ -597,7 +582,7 @@ fn move_items_no_replace(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result
     let src = src.as_ref();
     let dst = dst.as_ref();
 
-    try_creating_placeholders(src, dst)?;
+    let file_type = try_creating_placeholders(src, dst)?;
 
     // Try to rename first (fastest option for same filesystem)
     let Err(e) = std::fs::rename(src, dst) else { return Ok(()) };
@@ -606,38 +591,37 @@ fn move_items_no_replace(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result
     if !needs_cross_device_copy {
         return Err((src.to_owned(), e));
     }
+    if file_type.is_symlink() {
+        // Copying a symlink this way would copy its target instead of the link.
+        fs::remove_file(dst).map_err(|e| (dst.to_owned(), e))?;
+        return Err((src.to_owned(), e));
+    }
 
     debug!("Cross-device move detected, falling back to copy+delete for {:?}", src);
 
-    // Copy the file/directory
-    if src.is_dir() {
+    if file_type.is_dir() {
         copy_dir_all(src, dst)?;
-    } else {
-        std::fs::copy(src, dst).map_err(|e| (src.to_owned(), e))?;
-    }
-
-    // Remove the source
-    if src.is_dir() {
         std::fs::remove_dir_all(src).map_err(|e| (src.to_owned(), e))?;
     } else {
+        std::fs::copy(src, dst).map_err(|e| (src.to_owned(), e))?;
         std::fs::remove_file(src).map_err(|e| (src.to_owned(), e))?;
     }
 
     Ok(())
 }
 
-fn try_creating_placeholders(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<(), FsError> {
+fn try_creating_placeholders(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<fs::FileType, FsError> {
     let src = src.as_ref();
     let dst = dst.as_ref();
-    let metadata = src.symlink_metadata().map_err(|e| (src.to_owned(), e))?;
-    if metadata.is_dir() {
+    let file_type = src.symlink_metadata().map_err(|e| (src.to_owned(), e))?.file_type();
+    if file_type.is_dir() {
         // NOTE create_dir fails if the directory already exists
         std::fs::create_dir(dst).map_err(|e| (dst.to_owned(), e))?;
     } else {
         // Symlink or file
         OpenOptions::new().create_new(true).write(true).open(dst).map_err(|e| (dst.to_owned(), e))?;
     }
-    Ok(())
+    Ok(file_type)
 }
 
 /// Helper function to recursively copy a directory
@@ -736,9 +720,8 @@ fn home_trash() -> Result<PathBuf, Error> {
     Err(Error::Unknown { description: "Neither the XDG_DATA_HOME nor the HOME environment variable was found".into() })
 }
 
-fn get_first_topdir_containing_path<'a>(path: &Path, mnt_points: &'a [MountPoint]) -> &'a Path {
-    let root: &'static Path = Path::new("/");
-    mnt_points.iter().map(|mp| mp.mnt_dir.as_path()).find(|mount_path| path.starts_with(mount_path)).unwrap_or(root)
+fn get_first_topdir_containing_path<'a>(path: &Path, mnt_points: &'a [PathBuf]) -> &'a Path {
+    mnt_points.iter().map(PathBuf::as_path).find(|mount_path| path.starts_with(mount_path)).unwrap_or(Path::new("/"))
 }
 
 /// Canonicalize a path. If the path doesn't exist, the canonical form of the
@@ -761,186 +744,111 @@ fn canonicalize_path_or_parents(mut path: &Path) -> Result<PathBuf, Error> {
     }
 }
 
-struct MountPoint {
-    mnt_dir: PathBuf,
-    _mnt_type: String,
-    _mnt_fsname: String,
-}
-
 /// Sorted by longest path first
-fn get_sorted_mount_points() -> Result<Vec<MountPoint>, Error> {
+fn get_sorted_mount_points() -> Result<Vec<PathBuf>, Error> {
     let mut mount_points = get_mount_points()?;
-    mount_points.sort_unstable_by(|a, b| {
-        let a = a.mnt_dir.as_os_str().as_bytes().len();
-        let b = b.mnt_dir.as_os_str().as_bytes().len();
-        a.cmp(&b).reverse()
-    });
+    mount_points.sort_unstable_by_key(|path| std::cmp::Reverse(path.as_os_str().len()));
     Ok(mount_points)
 }
 
 #[cfg(target_os = "linux")]
-fn get_mount_points() -> Result<Vec<MountPoint>, Error> {
-    use once_cell::sync::Lazy;
-    use scopeguard::defer;
-    use std::ffi::{CStr, CString};
-    use std::sync::Mutex;
-
-    // The getmntinfo() function writes the array of structures to an internal
-    // static object and returns a pointer to that object.  Subsequent calls to
-    // getmntent() will modify the same object. This means that the function is
-    // not threadsafe. To help prevent multiple threads using it concurrently
-    // via get_mount_points a Mutex is used.
-    // We understand that threads can still call `libc::getmntent(…)` directly
-    // to bypass the lock and trigger UB.
-    static LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
-    let _lock = LOCK.lock().unwrap();
-
-    //let file;
-    let read_arg = CString::new("r").unwrap();
-    let mounts_path = CString::new("/proc/mounts").unwrap();
-    let mut file = unsafe { libc::fopen(mounts_path.as_c_str().as_ptr(), read_arg.as_c_str().as_ptr()) };
-    if file.is_null() {
-        let mtab_path = CString::new("/etc/mtab").unwrap();
-        file = unsafe { libc::fopen(mtab_path.as_c_str().as_ptr(), read_arg.as_c_str().as_ptr()) };
+fn get_mount_points() -> Result<Vec<PathBuf>, Error> {
+    let (path, file) = File::open("/proc/mounts")
+        .map(|file| ("/proc/mounts", file))
+        .or_else(|_| File::open("/etc/mtab").map(|file| ("/etc/mtab", file)))
+        .map_err(|_| Error::Unknown {
+            description: "Neither '/proc/mounts' nor '/etc/mtab' could be opened.".into(),
+        })?;
+    let mount_points = read_mount_points(BufReader::new(file)).map_err(|e| fs_error(path, e))?;
+    if mount_points.is_empty() {
+        return Err(Error::Unknown { description: format!("No mount points were found in {path:?}.") });
     }
-    if file.is_null() {
-        return Err(Error::Unknown { description: "Neither '/proc/mounts' nor '/etc/mtab' could be opened.".into() });
+    Ok(mount_points)
+}
+
+#[cfg(target_os = "linux")]
+fn read_mount_points(reader: impl BufRead) -> std::io::Result<Vec<PathBuf>> {
+    let mut mount_points = Vec::new();
+    for line in reader.split(b'\n') {
+        let line = line?;
+        // Newlines delimit records; only space and tab delimit fields.
+        let mut fields = line.split(|b| matches!(b, b' ' | b'\t')).filter(|field| !field.is_empty());
+        if fields.next().is_none_or(|source| source.starts_with(b"#")) {
+            continue;
+        }
+        let Some(mut dir) = fields.next().filter(|dir| dir.starts_with(b"/") && !dir.contains(&0)) else {
+            continue;
+        };
+        let mut bytes = Vec::with_capacity(dir.len());
+        // Decode in one pass so an escaped backslash cannot start another escape.
+        loop {
+            let (byte, rest) = match dir {
+                [b'\\', b'0', b'4', b'0', rest @ ..] => (b' ', rest),
+                [b'\\', b'0', b'1', b'1', rest @ ..] => (b'\t', rest),
+                [b'\\', b'0', b'1', b'2', rest @ ..] => (b'\n', rest),
+                [b'\\', b'1', b'3', b'4', rest @ ..] | [b'\\', b'\\', rest @ ..] => (b'\\', rest),
+                [byte, rest @ ..] => (*byte, rest),
+                [] => break,
+            };
+            bytes.push(byte);
+            dir = rest;
+        }
+        mount_points.push(OsString::from_vec(bytes).into());
     }
-    defer! { unsafe { libc::fclose(file); } }
-    let mut result = Vec::new();
+    Ok(mount_points)
+}
+
+#[cfg(any(target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+fn get_mount_points() -> Result<Vec<PathBuf>, Error> {
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+    use libc::getfsstat;
+    // libc::statvfs matches the NetBSD 9 ABI of getvfsstat, not the newer __getvfsstat90.
+    #[cfg(target_os = "netbsd")]
+    use libc::getvfsstat as getfsstat;
+    #[cfg(not(target_os = "netbsd"))]
+    use libc::statfs as Stat;
+    #[cfg(target_os = "netbsd")]
+    use libc::statvfs as Stat;
+    #[cfg(not(target_os = "dragonfly"))]
+    use libc::MNT_NOWAIT;
+
+    // DragonFly exports getfsstat, but the Rust libc crate doesn't bind it.
+    // Both this signature and the flag value are from DragonFly's <sys/mount.h>.
+    #[cfg(target_os = "dragonfly")]
+    unsafe extern "C" {
+        fn getfsstat(buf: *mut Stat, bufsize: libc::c_long, flags: libc::c_int) -> libc::c_int;
+    }
+    #[cfg(target_os = "dragonfly")]
+    const MNT_NOWAIT: libc::c_int = 2;
+
+    let read_error =
+        |_| Error::Unknown { description: format!("Cannot read the mount table: {}", std::io::Error::last_os_error()) };
+    // SAFETY: A null buffer and zero size ask for just the count. Mount names don't need a stats refresh.
+    let count = unsafe { getfsstat(std::ptr::null_mut(), 0, MNT_NOWAIT) };
+    let mut len = usize::try_from(count).map_err(read_error)? + 1;
+    let mut buffer: Vec<Stat> = Vec::new();
     loop {
-        let mntent = unsafe { libc::getmntent(file) };
-        if mntent.is_null() {
-            break;
+        buffer
+            .try_reserve_exact(len - buffer.len())
+            .map_err(|e| Error::Unknown { description: format!("Cannot allocate a mount table buffer: {e}") })?;
+        // SAFETY: All fields of these C structs allow zero initialization.
+        buffer.resize_with(len, || unsafe { std::mem::zeroed() });
+        let size = std::mem::size_of_val(buffer.as_slice());
+        // SAFETY: The buffer is writable for `size` bytes. Vec limits it to isize::MAX,
+        // which fits both the size_t (OpenBSD/NetBSD) and c_long (FreeBSD/DragonFly) ABIs.
+        let count = unsafe { getfsstat(buffer.as_mut_ptr(), size as _, MNT_NOWAIT) };
+        let count = usize::try_from(count).map_err(read_error)?;
+        if count < len {
+            return Ok(buffer[..count]
+                .iter()
+                .map(|stat| &stat.f_mntonname)
+                .filter(|name| name[0] != 0)
+                .map(|name| OsString::from_vec(name.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect()).into())
+                .collect());
         }
-        let dir = unsafe { CStr::from_ptr((*mntent).mnt_dir).to_str().unwrap() };
-        if dir.is_empty() {
-            continue;
-        }
-        let mount_point = unsafe {
-            MountPoint {
-                mnt_dir: dir.into(),
-                _mnt_fsname: CStr::from_ptr((*mntent).mnt_fsname).to_str().unwrap().into(),
-                _mnt_type: CStr::from_ptr((*mntent).mnt_type).to_str().unwrap().into(),
-            }
-        };
-        result.push(mount_point);
+        // A full buffer may mean mounts were added after the count query. Retry with more room.
+        len = count.max(len * 2);
     }
-    if result.is_empty() {
-        return Err(Error::Unknown {
-            description: "A mount points file could be opened, but the call to `getmntent` returned NULL.".into(),
-        });
-    }
-    Ok(result)
-}
-
-#[cfg(any(target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd"))]
-fn get_mount_points() -> Result<Vec<MountPoint>, Error> {
-    use once_cell::sync::Lazy;
-    use std::sync::Mutex;
-
-    // The getmntinfo() function writes the array of structures to an internal
-    // static object and returns a pointer to that object.  Subsequent calls to
-    // getmntinfo() will modify the same object. This means that the function is
-    // not threadsafe. To help prevent multiple threads using it concurrently
-    // via get_mount_points a Mutex is used.
-    // We understand that threads can still call `libc::getmntinfo(…)` directly
-    // to bypass the lock and trigger UB.
-    static LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
-    let _lock = LOCK.lock().unwrap();
-
-    fn c_buf_to_str(buf: &[libc::c_char]) -> Option<&str> {
-        let buf: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr() as _, buf.len()) };
-        if let Some(pos) = buf.iter().position(|x| *x == 0) {
-            // Shrink buffer to omit the null bytes
-            std::str::from_utf8(&buf[..pos]).ok()
-        } else {
-            std::str::from_utf8(buf).ok()
-        }
-    }
-    let mut fs_infos: *mut libc::statfs = std::ptr::null_mut();
-    let count = unsafe { libc::getmntinfo(&mut fs_infos, libc::MNT_WAIT) };
-    if count < 1 {
-        return Ok(Vec::new());
-    }
-    let fs_infos: &[libc::statfs] = unsafe { std::slice::from_raw_parts(fs_infos as _, count as _) };
-
-    let mut result = Vec::new();
-    for fs_info in fs_infos {
-        if fs_info.f_mntfromname[0] == 0 || fs_info.f_mntonname[0] == 0 {
-            // If we have missing information, no need to look any further...
-            continue;
-        }
-        let fs_type = c_buf_to_str(&fs_info.f_fstypename).unwrap_or_default();
-        let mount_to = match c_buf_to_str(&fs_info.f_mntonname) {
-            Some(m) => m,
-            None => {
-                debug!("Cannot get disk mount point, ignoring it.");
-                continue;
-            }
-        };
-        let mount_from = c_buf_to_str(&fs_info.f_mntfromname).unwrap_or_default();
-
-        let mount_point =
-            MountPoint { mnt_dir: mount_to.into(), _mnt_fsname: mount_from.into(), _mnt_type: fs_type.into() };
-        result.push(mount_point);
-    }
-    Ok(result)
-}
-
-#[cfg(target_os = "netbsd")]
-fn get_mount_points() -> Result<Vec<MountPoint>, Error> {
-    use once_cell::sync::Lazy;
-    use std::sync::Mutex;
-
-    // The getmntinfo() function writes the array of structures to an internal
-    // static object and returns a pointer to that object.  Subsequent calls to
-    // getmntinfo() will modify the same object. This means that the function is
-    // not threadsafe. To help prevent multiple threads using it concurrently
-    // via get_mount_points a Mutex is used.
-    // We understand that threads can still call `libc::getmntinfo(…)` directly
-    // to bypass the lock and trigger UB.
-    // NetBSD does not support statfs since 2005, so we need to use statvfs instead.
-    static LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
-    let _lock = LOCK.lock().unwrap();
-
-    fn c_buf_to_str(buf: &[libc::c_char]) -> Option<&str> {
-        let buf: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr() as _, buf.len()) };
-        if let Some(pos) = buf.iter().position(|x| *x == 0) {
-            // Shrink buffer to omit the null bytes
-            std::str::from_utf8(&buf[..pos]).ok()
-        } else {
-            std::str::from_utf8(buf).ok()
-        }
-    }
-    let mut fs_infos: *mut libc::statvfs = std::ptr::null_mut();
-    let count = unsafe { libc::getmntinfo(&mut fs_infos, libc::MNT_WAIT) };
-    if count < 1 {
-        return Ok(Vec::new());
-    }
-    let fs_infos: &[libc::statvfs] = unsafe { std::slice::from_raw_parts(fs_infos as _, count as _) };
-
-    let mut result = Vec::new();
-    for fs_info in fs_infos {
-        if fs_info.f_mntfromname[0] == 0 || fs_info.f_mntonname[0] == 0 {
-            // If we have missing information, no need to look any further...
-            continue;
-        }
-        let fs_type = c_buf_to_str(&fs_info.f_fstypename).unwrap_or_default();
-        let mount_to = match c_buf_to_str(&fs_info.f_mntonname) {
-            Some(m) => m,
-            None => {
-                debug!("Cannot get disk mount point, ignoring it.");
-                continue;
-            }
-        };
-        let mount_from = c_buf_to_str(&fs_info.f_mntfromname).unwrap_or_default();
-
-        let mount_point =
-            MountPoint { mnt_dir: mount_to.into(), _mnt_fsname: mount_from.into(), _mnt_type: fs_type.into() };
-        result.push(mount_point);
-    }
-    Ok(result)
 }
 
 #[cfg(not(any(
@@ -950,7 +858,7 @@ fn get_mount_points() -> Result<Vec<MountPoint>, Error> {
     target_os = "openbsd",
     target_os = "netbsd"
 )))]
-fn get_mount_points() -> Result<Vec<MountPoint>, Error> {
+fn get_mount_points() -> Result<Vec<PathBuf>, Error> {
     // On platforms that don't have support yet, return an error
     Err(Error::Unknown { description: "Mount points cannot be determined on this operating system".into() })
 }
@@ -985,7 +893,6 @@ fn deletion_timestamp(local: jiff::civil::DateTime, tz: &jiff::tz::TimeZone) -> 
 
 #[cfg(test)]
 mod tests {
-    use defer::defer;
     use serial_test::serial;
     use std::{
         collections::{hash_map::Entry, HashMap},
@@ -1078,7 +985,52 @@ mod tests {
     }
 
     #[test]
-    #[serial]
+    fn per_volume_trashinfo_uses_the_source_volume_when_the_trash_is_a_mount() {
+        let volume = tempfile::tempdir().unwrap();
+        let topdir = volume.path();
+        let shared_trash = topdir.join(".Trash");
+        std::fs::create_dir(&shared_trash).unwrap();
+        std::fs::set_permissions(&shared_trash, std::fs::Permissions::from_mode(0o1777)).unwrap();
+
+        for trash in [shared_trash.join("1000"), topdir.join(".Trash-1000")] {
+            let receipt = trash.join("info/report.txt.trashinfo");
+            let payload = trash.join("files/report.txt");
+            std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(payload.parent().unwrap()).unwrap();
+            std::fs::write(&receipt, b"[Trash Info]\nPath=docs/report.txt\n").unwrap();
+            std::fs::write(&payload, b"payload").unwrap();
+
+            // Model a nested mount at the trash directory without mounting anything.
+            let mount_points = [trash.clone(), topdir.to_owned()];
+            let folders = super::discover_trash_folders(Ok(topdir.join("home/Trash")), &mount_points, 1000).unwrap();
+            let items = super::list_trash_folders(folders);
+            assert_eq!(items.len(), 1);
+            let original = topdir.join("docs/report.txt");
+            assert_eq!(items[0].original_path(), original);
+            restore_all(items).unwrap();
+            assert_eq!(std::fs::read(&original).unwrap(), b"payload");
+            assert!(!receipt.exists());
+            assert!(!payload.exists());
+            std::fs::remove_file(original).unwrap();
+            std::fs::remove_dir_all(trash).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mount_table_preserves_escapes_and_non_utf8_paths() {
+        let table = b"\n\t # comment\nmissing_mount_dir\nnone relative\nnone /nul\0byte\n\
+                      none / tmpfs rw 0 0\n\
+                      \t/dev/\xff\t /mnt/has\\040space\\011tab\\012newline\\134040 tmpfs rw 0 0\n\
+                      none /mnt/raw\r\x0c\xff tmpfs rw 0 0\n\
+                      none /mnt/mtab\\\\\\x tmpfs rw 0 0";
+        let paths = super::read_mount_points(&table[..]).unwrap();
+        let expected =
+            [b"/".as_slice(), b"/mnt/has space\ttab\nnewline\\040", b"/mnt/raw\r\x0c\xff", b"/mnt/mtab\\\\x"];
+        assert_eq!(paths, expected.map(|bytes| PathBuf::from(OsString::from_vec(bytes.to_vec()))));
+    }
+
+    #[test]
     fn list_trashinfo_records_preserves_paths_and_ignores_invalid_records() {
         let root = tempfile::tempdir().unwrap();
         let data_home = root.path().join("data%20literal");
@@ -1087,14 +1039,6 @@ mod tests {
         let original = data_home.join("original");
         for directory in [&info, &files, &original] {
             std::fs::create_dir_all(directory).unwrap();
-        }
-        let previous_data_home = env::var_os("XDG_DATA_HOME");
-        env::set_var("XDG_DATA_HOME", &data_home);
-        defer! {
-            match previous_data_home {
-                Some(value) => env::set_var("XDG_DATA_HOME", value),
-                None => env::remove_var("XDG_DATA_HOME"),
-            }
         }
 
         let equals = original.join("a=b.txt");
@@ -1191,12 +1135,9 @@ mod tests {
             std::fs::write(files.join(id), b"payload").unwrap();
         }
 
-        let items: HashMap<_, _> = list()
-            .unwrap()
-            .into_iter()
-            .filter(|item| Path::new(&item.id).starts_with(&info))
-            .map(|item| (item.id.clone(), item))
-            .collect();
+        let folders = super::discover_trash_folders(Ok(data_home.join("Trash")), &[], 1000).unwrap();
+        let items: HashMap<_, _> =
+            super::list_trash_folders(folders).into_iter().map(|item| (item.id.clone(), item)).collect();
         for (id, _, expected) in &cases {
             let receipt = info.join(format!("{id}.trashinfo"));
             match expected {
@@ -1266,6 +1207,32 @@ mod tests {
         // Let's try to purge all the items we just created but ignore any errors
         // as this test should succeed as long as `list` works properly.
         let _ = purge_all(items.into_values().flatten());
+    }
+
+    #[test]
+    fn restore_symlink_to_existing_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        let receipt = root.path().join("Trash/info/link.trashinfo");
+        let payload = root.path().join("Trash/files/link");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(payload.parent().unwrap()).unwrap();
+        std::fs::write(&receipt, b"[Trash Info]\nPath=link\n").unwrap();
+        unix::fs::symlink(&target, &payload).unwrap();
+
+        restore_all([crate::TrashItem {
+            id: receipt.clone().into_os_string(),
+            name: "link".into(),
+            original_parent: root.path().to_owned(),
+            time_deleted: -1,
+        }])
+        .unwrap();
+
+        assert_eq!(std::fs::read_link(root.path().join("link")).unwrap(), target);
+        assert!(target.is_dir());
+        assert!(!payload.is_symlink());
+        assert!(!receipt.exists());
     }
 
     #[test]
