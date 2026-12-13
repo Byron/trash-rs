@@ -75,9 +75,8 @@ impl TestContainer {
 
     /// Execute a shell command inside the container and return its exit code.
     ///
-    /// testcontainers 0.23 runs exec in detached mode, so `exit_code()` can
-    /// return `Ok(None)` until the process actually exits. We poll until the
-    /// exit code appears (up to 5 s).
+    /// `exit_code()` can return `Ok(None)` while the process is still running.
+    /// Poll for the exit code for up to 5 seconds.
     async fn exec_cmd(&self, cmd: &str) -> i64 {
         let result = self
             .inner
