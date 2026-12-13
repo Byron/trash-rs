@@ -5,6 +5,100 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 5.4.1 (2026-12-13)
+
+### Bug Fixes
+
+- <csr-id-296f2acc37886d986b1c224b7e38817726560015/> store mount-relative paths in per-volume trash
+- <csr-id-190db68f1ec01452a3817a3b9b6fe6601e0d5901/> leave items that cannot be recycled where they are
+  `delete` and `delete_all` handed every item to `IFileOperation::DeleteItem`
+  with `FOF_NO_UI | FOF_ALLOWUNDO | FOF_WANTNUKEWARNING`. Where the shell cannot
+  recycle an item, `DeleteItem` deletes it permanently instead:
+  
+  - A file larger than the Recycle Bin may hold: `FOF_WANTNUKEWARNING`, which
+    partially overrides the `FOF_NOCONFIRMATION` in `FOF_NO_UI`, makes the
+    shell ask "This file is too big to recycle. Do you want to permanently
+    delete it?" in a modal dialog. `PerformOperations` waits for the answer,
+    forever in a process whose windows nobody sees, such as a service, a CI
+    job or an SSH session, and the other items of the call wait with it.
+    Answering yes deletes the file.
+  - A file on a network share, which has no Recycle Bin: deleted permanently
+    without asking, and `delete` returns `Ok(())`.
+  
+  No operation flags make `DeleteItem` either recycle or fail: without
+  `FOF_WANTNUKEWARNING`, or with `FOFX_RECYCLEONDELETE`, the oversized file is
+  deleted permanently without asking as well, and `FOFX_EARLYFAILURE` does not
+  stop the dialog.
+  
+  Every item is now moved with `ITransferSource::RecycleItem`, through the
+  transfer source of the folder that holds it. It only recycles: an item it
+  cannot recycle stays where it is, and the error names it and gives the
+  shell's reason, for example
+  
+      windows error: E:\data\big.bin: the item is too large for the Recycle Bin (0x80270037)
+      windows error: \\nas\share\file.txt: the Recycle Bin could not be found or is unavailable (0x8027003a)
+  
+  As before, an item that cannot be recycled does not keep the others from
+  being recycled, the first failure is reported with the number of further
+  ones, and a path the shell cannot parse fails the call before anything is
+  recycled.
+  
+  The progress sink that collected per-item results from `IFileOperation` is
+  gone, since `RecycleItem` returns each item's result itself; so is the
+  `windows-core` dependency, which only `#[implement]` needed.
+
+### Other
+
+- <csr-id-eecd4dcc60ec95d0a6a1a31b209f951e715730c6/> bundle Jiff timezone data for tests
+  The Linux Cross job panics when the timezone-file regression test
+  looks up Europe/Berlin without system zoneinfo. Enable Jiff's bundled
+  database for development builds so the test also runs in minimal
+  containers. Normal library builds still use the system database.
+  
+  The existing timezone regression test fails with Jiff's system
+  database backends disabled and passes with the bundle enabled.
+  Formatting and local Clippy checks pass.
+
+### Test
+
+- <csr-id-ce0316092cc76a60b1c5a5e1fd667c017541b19c/> isolate os_limited::metadata doctest from concurrent purges
+  The `os_limited::metadata` doctest called `list()` and then `metadata(&item).unwrap()`
+  on every item in the trash. Because `rustdoc --test` runs doctests concurrently
+  against the shared OS trash, this raced with the `os_limited::purge_all` doctests
+  removing their own temporary items, causing `metadata` to fail with
+  `ERROR_FILE_NOT_FOUND` (0x80070002) on Windows (and `NotFound` on freedesktop).
+  
+  Make the `metadata` doctest create, trash, inspect, and purge its own unique file,
+  matching the `purge_all` doctests right below it.
+
+### Commit Statistics
+
+<csr-read-only-do-not-edit/>
+
+- 8 commits contributed to the release over the course of 7 calendar days.
+- 26 days passed between releases.
+- 4 commits were understood as [conventional](https://www.conventionalcommits.org).
+- 1 unique issue was worked on: [#170](https://github.com/Byron/trash-rs/issues/170)
+
+### Commit Details
+
+<csr-read-only-do-not-edit/>
+
+<details><summary>view details</summary>
+
+- **[#170](https://github.com/Byron/trash-rs/issues/170)**
+  - Store mount-relative paths in per-volume trash ([`296f2ac`](https://github.com/Byron/trash-rs/commit/296f2acc37886d986b1c224b7e38817726560015))
+- **Uncategorized**
+  - Merge pull request #173 from Byron/fix/windows-never-delete-permanently ([`f98f7f3`](https://github.com/Byron/trash-rs/commit/f98f7f32ec6bafc3aa8d882215e856b670e508f8))
+  - Review ([`7d80371`](https://github.com/Byron/trash-rs/commit/7d803714b15f2413478d53e1f5fd5da1ce5d3daa))
+  - Merge pull request #172 from Byron/per-volume-trash-paths ([`71e2d56`](https://github.com/Byron/trash-rs/commit/71e2d565b522c4deb0a1356c8256d46b46c1553a))
+  - Isolate os_limited::metadata doctest from concurrent purges ([`ce03160`](https://github.com/Byron/trash-rs/commit/ce0316092cc76a60b1c5a5e1fd667c017541b19c))
+  - Leave items that cannot be recycled where they are ([`190db68`](https://github.com/Byron/trash-rs/commit/190db68f1ec01452a3817a3b9b6fe6601e0d5901))
+  - Merge pull request #169 from Byron/fix-ci ([`6ba7ca3`](https://github.com/Byron/trash-rs/commit/6ba7ca3bf2410958cfb0fe040cef5f8dd15d052a))
+  - Bundle Jiff timezone data for tests ([`eecd4dc`](https://github.com/Byron/trash-rs/commit/eecd4dcc60ec95d0a6a1a31b209f951e715730c6))
+
+</details>
+
 ## 5.4.0 (2026-11-17)
 
 ### New Features
@@ -30,7 +124,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <csr-read-only-do-not-edit/>
 
-- 4 commits contributed to the release.
+- 5 commits contributed to the release.
 - 12 days passed between releases.
 - 2 commits were understood as [conventional](https://www.conventionalcommits.org).
 - 0 issues like '(#ID)' were seen in commit messages
@@ -42,6 +136,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 <details><summary>view details</summary>
 
 - **Uncategorized**
+  - Release trash v5.4.0 ([`eaaccd3`](https://github.com/Byron/trash-rs/commit/eaaccd3a0bffb02177ba4720ba09bb8d545e6afe))
   - Merge pull request #167 from Byron/replace-chrono-with-jiff ([`9f71cfc`](https://github.com/Byron/trash-rs/commit/9f71cfc7feea6d8c3e9106b13c59bf96c914b076))
   - Address review feedback on local dates and cutoff precision ([`ad66cc1`](https://github.com/Byron/trash-rs/commit/ad66cc1e340df588121770de10c15825f9ca1bc5))
   - Locate the trash helper in both Cargo artifact layouts ([`a03f006`](https://github.com/Byron/trash-rs/commit/a03f00605a60bd7d9dc62163f2e3891b692145fc))
