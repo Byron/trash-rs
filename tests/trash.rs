@@ -231,6 +231,30 @@ fn delete_reports_why_an_item_was_refused() {
     }
 }
 
+/// The default quota and percentage-based policies are bounded by the volume
+/// size. Also account for an explicit per-volume MaxCapacity (in MiB).
+#[cfg(windows)]
+fn recycle_bin_quota_upper_bound(path: &Path) -> Option<u64> {
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+            $ErrorActionPreference = 'Stop'
+            $volume = Get-Volume -FilePath $env:TRASH_TEST_FIXTURE
+            if ($volume.DriveType -ne 'Fixed' -or $volume.Size -le 0) { exit 1 }
+            if ($volume.Path -notmatch '^\\\\\?\\Volume(\{[0-9a-f-]{36}\})\\$') { exit 1 }
+            $key = "HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\$($Matches[1])"
+            $maxMiB = [Microsoft.Win32.Registry]::GetValue($key, 'MaxCapacity', 0)
+            if ($null -ne $maxMiB -and $maxMiB -isnot [int]) { exit 1 }
+            [Math]::Max([uint64]$volume.Size, [uint64]$maxMiB * 1MB)
+        "#])
+        .env("TRASH_TEST_FIXTURE", path.canonicalize().ok()?)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&output.stdout).ok()?.trim().parse().ok()
+}
+
 /// A file larger than the Recycle Bin may hold is left where it is, the items
 /// around it are recycled, and `delete_all` names the file and the reason.
 /// The shell used to ask whether to delete such a file permanently instead,
@@ -244,16 +268,30 @@ fn delete_all_keeps_an_item_too_large_for_the_recycle_bin() {
     use std::{sync::mpsc, time::Duration};
     use windows::{core::HRESULT, Win32::UI::Shell::COPYENGINE_E_RECYCLE_SIZE_TOO_BIG};
 
+    const FIXTURE_SIZE: u64 = 1 << 40;
+
     init_logging();
-    let before = get_unique_name();
-    let too_large = format!("{}.bin", get_unique_name());
-    let after = get_unique_name();
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let before = dir.path().join(get_unique_name());
+    let too_large = dir.path().join("too-large.bin");
+    let after = dir.path().join(get_unique_name());
+    File::create_new(&too_large).unwrap();
+    let Some(quota_bound) = recycle_bin_quota_upper_bound(&too_large) else {
+        eprintln!("skipped: could not determine a Recycle Bin quota bound for {too_large:?}");
+        return;
+    };
+    if FIXTURE_SIZE <= quota_bound {
+        eprintln!("skipped: the fixture may fit within the Recycle Bin quota ({quota_bound} byte upper bound)");
+        return;
+    }
+    let output = std::process::Command::new("fsutil").args(["sparse", "setflag"]).arg(&too_large).output().unwrap();
+    if !output.status.success() {
+        eprintln!("skipped: could not mark {too_large:?} sparse: {output:?}");
+        return;
+    }
+    File::options().write(true).open(&too_large).unwrap().set_len(FIXTURE_SIZE).unwrap();
     File::create_new(&before).unwrap();
     File::create_new(&after).unwrap();
-    File::create_new(&too_large).unwrap();
-    let output = std::process::Command::new("fsutil").args(["sparse", "setflag", &too_large]).output().unwrap();
-    assert!(output.status.success(), "fsutil sparse setflag {too_large}: {output:?}");
-    File::options().write(true).open(&too_large).unwrap().set_len(1 << 40).unwrap();
 
     // Should the dialog come back, fail rather than wait for an answer.
     let (sender, receiver) = mpsc::channel();
@@ -262,16 +300,23 @@ fn delete_all_keeps_an_item_too_large_for_the_recycle_bin() {
     let result =
         receiver.recv_timeout(Duration::from_secs(60)).expect("`delete_all` did not return: a dialog is open?");
 
-    let kept = Path::new(&too_large).exists();
-    if kept {
-        std::fs::remove_file(&too_large).unwrap();
+    assert!(too_large.exists(), "the file was deleted: {result:?}");
+    let recycled_items = trash::os_limited::list().expect("could not list the Recycle Bin");
+    let original_parent = dir.path().canonicalize().unwrap();
+    for path in [&before, &after] {
+        assert!(!path.try_exists().unwrap(), "{path:?} is still at its original path");
+        let name = path.file_name().unwrap();
+        assert!(
+            recycled_items.iter().any(|item| {
+                item.name == name && item.original_parent.canonicalize().is_ok_and(|parent| parent == original_parent)
+            }),
+            "{path:?} is missing from the Recycle Bin"
+        );
     }
-    assert!(kept, "the file was deleted: {result:?}");
-    assert!(!Path::new(&before).exists() && !Path::new(&after).exists(), "the other items were not recycled");
     match result {
         Err(trash::Error::Os { code, description }) => {
             assert_eq!(HRESULT(code), COPYENGINE_E_RECYCLE_SIZE_TOO_BIG, "unexpected code: {description}");
-            assert!(description.contains(&too_large), "the item is not named: {description}");
+            assert!(description.contains("too-large.bin"), "the item is not named: {description}");
             assert!(description.contains("too large for the Recycle Bin"), "the reason is missing: {description}");
         }
         other => panic!("expected Error::Os, got {other:?}"),
