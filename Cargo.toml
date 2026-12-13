@@ -1,15 +1,15 @@
 [package]
 name = "trash"
-version = "5.4.1"
+version = "5.4.2"
 authors = ["Artur Kovacs <kovacs.artur.barnabas@gmail.com>"]
 license = "MIT"
 readme = "README.md"
-description = "A library for moving files and folders to the Recycle Bin"
+description = "Unmaintained Rust library for moving files and folders to the Trash or Recycle Bin"
 keywords = ["remove", "trash", "rubbish", "recycle", "bin"]
-repository = "https://github.com/ArturKovacs/trash"
+repository = "https://github.com/Byron/trash-rs"
 edition = "2021"
 rust-version = "1.87.0"
-include = ["src/**/*", "LICENSE.txt", "README.md", "CHANGELOG.md", "build.rs"]
+include = ["/src", "/examples", "/tests", "/LICENSE.txt", "/README.md", "/CHANGELOG.md"]
 
 [package.metadata.docs.rs]
 targets = [

@@ -1,5 +1,8 @@
 //! Move files and directories to the operating system's Trash or Recycle Bin.
 //!
+//! **This crate is unmaintained.** `5.4.2` is the final planned release. No further fixes,
+//! including security fixes, are planned. The source remains available under the MIT license.
+//!
 //! On Windows and with the Freedesktop backend, `os_limited` also provides functions to list,
 //! inspect, restore, and permanently purge trash entries.
 //!
